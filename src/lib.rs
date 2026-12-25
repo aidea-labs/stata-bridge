@@ -16,6 +16,8 @@ pub mod runtime;
 
 pub mod worker;
 
+pub mod sandbox;
+
 pub mod protocol;
 
 pub mod ipc;

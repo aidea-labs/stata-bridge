@@ -175,6 +175,8 @@ fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Sandbox activation must precede all Stata startup and input processing.
+    unsafe { stata_bridge::sandbox::enter_worker_sandbox()? };
     let (input, output) = protocol_streams()?;
     let installation = installation()?;
 
