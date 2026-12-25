@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::graphics::{GraphArtifact, GraphExportOptions, GraphInfo};
+
 /// Current IPC protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -24,10 +26,21 @@ pub struct Request {
 #[serde(tag = "method", content = "params")]
 #[serde(rename_all = "snake_case")]
 pub enum RequestMethod {
-    Execute { task_id: TaskId, command: String },
-    Interrupt { task_id: TaskId },
+    Execute {
+        task_id: TaskId,
+        command: String,
+    },
+    Interrupt {
+        task_id: TaskId,
+    },
     Shutdown,
     Ping,
+    ListGraphs,
+    ExportGraph {
+        name: String,
+        #[serde(default)]
+        options: GraphExportOptions,
+    },
 }
 
 /// Response sent from the worker to the host.
@@ -55,6 +68,12 @@ pub enum ResponseResult {
         task_id: TaskId,
     },
     Pong,
+    GraphList {
+        graphs: Vec<GraphInfo>,
+    },
+    GraphExport {
+        artifact: GraphArtifact,
+    },
     /// The worker stopped accepting requests and will finish any admitted task.
     ShutdownAccepted,
     Error {

@@ -6,19 +6,37 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery, StataEdition, StataInstallation};
+use stata_bridge::graphics::{GraphExportOptions, GraphFailure, GraphStore};
 use stata_bridge::ipc::{read_message, write_message};
 use stata_bridge::protocol::*;
 use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
 
 struct Task {
     request_id: RequestId,
-    id: TaskId,
-    command: String,
+    operation: Operation,
+}
+
+enum Operation {
+    Execute {
+        id: TaskId,
+        command: String,
+    },
+    ListGraphs,
+    ExportGraph {
+        name: String,
+        options: GraphExportOptions,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+enum Active {
+    Execute(TaskId),
+    Graph,
 }
 
 #[derive(Default)]
 struct Tasks {
-    active: Option<TaskId>,
+    active: Option<Active>,
     used: HashSet<TaskId>,
 }
 
@@ -102,21 +120,44 @@ fn control(
                 } else if !tasks.used.insert(task_id) {
                     error("duplicate_task_id", "Task IDs cannot be reused")
                 } else {
-                    tasks.active = Some(task_id);
+                    tasks.active = Some(Active::Execute(task_id));
                     // There can only be one admitted task, including the
                     // handoff to the runtime thread.
                     execute
                         .try_send(Task {
                             request_id: id,
-                            id: task_id,
-                            command,
+                            operation: Operation::Execute {
+                                id: task_id,
+                                command,
+                            },
+                        })
+                        .map_err(io::Error::other)?;
+                    continue;
+                }
+            }
+            method @ (RequestMethod::ListGraphs | RequestMethod::ExportGraph { .. }) => {
+                if tasks.active.is_some() {
+                    error("worker_busy", "A task is already running")
+                } else {
+                    let operation = match method {
+                        RequestMethod::ListGraphs => Operation::ListGraphs,
+                        RequestMethod::ExportGraph { name, options } => {
+                            Operation::ExportGraph { name, options }
+                        }
+                        _ => unreachable!("matched a graph method"),
+                    };
+                    tasks.active = Some(Active::Graph);
+                    execute
+                        .try_send(Task {
+                            request_id: id,
+                            operation,
                         })
                         .map_err(io::Error::other)?;
                     continue;
                 }
             }
             RequestMethod::Interrupt { task_id } => {
-                if tasks.active != Some(task_id) {
+                if tasks.active != Some(Active::Execute(task_id)) {
                     error("task_not_active", "No active task matches this Task ID")
                 } else {
                     match &interrupt {
@@ -143,6 +184,10 @@ fn control(
         connection.respond(id, result)?;
     }
     Ok(())
+}
+
+fn graph_error(failure: GraphFailure) -> ResponseResult {
+    error(failure.code, failure.message)
 }
 
 fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
@@ -200,19 +245,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         move || control(&connection, input, execute, interrupt)
     })?;
 
+    let mut graphs = GraphStore::default();
     for task in commands {
-        let result = unsafe {
-            runtime.execute_with_start(&task.command, || {
-                connection.event(EventKind::TaskStarted { task_id: task.id })
-            })
-        };
-        let response = match result {
-            Ok(result) => ResponseResult::Execution {
-                task_id: task.id,
-                return_code: result.return_code,
-                output: result.output,
-            },
-            Err(error_message) => error("execution_error", error_message.to_string()),
+        let response = match task.operation {
+            Operation::Execute { id, command } => {
+                let result = unsafe {
+                    runtime.execute_with_start(&command, || {
+                        connection.event(EventKind::TaskStarted { task_id: id })
+                    })
+                };
+                match result {
+                    Ok(result) => ResponseResult::Execution {
+                        task_id: id,
+                        return_code: result.return_code,
+                        output: result.output,
+                    },
+                    Err(failure) => error("execution_error", failure.to_string()),
+                }
+            }
+            Operation::ListGraphs => unsafe { GraphStore::list(&mut runtime) }
+                .map(|graphs| ResponseResult::GraphList { graphs })
+                .unwrap_or_else(graph_error),
+            Operation::ExportGraph { name, options } => {
+                unsafe { graphs.export(&mut runtime, &name, options) }
+                    .map(|artifact| ResponseResult::GraphExport { artifact })
+                    .unwrap_or_else(graph_error)
+            }
         };
 
         // Publish completion before the control thread can admit another task.
@@ -228,6 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .join()
         .map_err(|_| io::Error::other("Stata control thread panicked"))??;
     drop(connection);
+    drop(graphs);
     unsafe { runtime.shutdown()? };
     Ok(())
 }

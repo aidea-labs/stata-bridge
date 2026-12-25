@@ -1,12 +1,14 @@
 //! High-level Rust API for a persistent Stata session.
 
 use std::collections::HashMap;
-use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 use crate::error::StataError;
+use crate::graphics::{GraphArtifact, GraphExportOptions, GraphInfo};
 use crate::protocol::{
     EventKind, PROTOCOL_VERSION, Request, RequestId, RequestMethod, ResponseResult, TaskId,
     WorkerMessage,
@@ -86,9 +88,20 @@ pub struct StataTask {
 }
 
 struct ActiveTask {
-    id: TaskId,
-    result: Completion<StataResult>,
-    started: bool,
+    id: RequestId,
+    operation: ActiveOperation,
+}
+
+enum ActiveOperation {
+    Execute {
+        result: Completion<StataResult>,
+        started: bool,
+    },
+    Graph {
+        reply: Completion<ResponseResult>,
+        export: bool,
+        expired: bool,
+    },
 }
 
 struct PendingControl {
@@ -115,6 +128,7 @@ struct State {
 // Serialize request writes and registration with response dispatch so a
 // fast reply cannot arrive before its task or control request is recorded.
 struct Shared {
+    graph_root: PathBuf,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -155,6 +169,7 @@ impl StataSession {
             .take_io()
             .map_err(|error| StataError::Initialization(error.into()))?;
         let shared = Arc::new(Shared {
+            graph_root: worker.graph_root().to_path_buf(),
             state: Mutex::new(State {
                 sender,
                 next_id: 1,
@@ -236,11 +251,102 @@ impl StataSession {
         )?;
         state.active = Some(ActiveTask {
             id,
-            result: Arc::clone(&task.result),
-            started: false,
+            operation: ActiveOperation::Execute {
+                result: Arc::clone(&task.result),
+                started: false,
+            },
         });
         self.last_task = Some(task.clone());
         Ok(task)
+    }
+
+    /// List the graphs currently in this session's Stata memory.
+    ///
+    /// Returns [StataError::Busy] while another operation is running.
+    pub fn list_graphs(&mut self) -> Result<Vec<GraphInfo>, StataError> {
+        match self.graph_request(RequestMethod::ListGraphs)? {
+            ResponseResult::GraphList { graphs } => Ok(graphs),
+            _ => unreachable!("graph reply was checked by the reader"),
+        }
+    }
+
+    /// Export the named graph to a Bridge-managed local file.
+    ///
+    /// The file is valid until the worker exits, and callers may unlink it
+    /// sooner. Export can make this graph the current graph in Stata.
+    /// A timeout leaves the runtime busy until the operation finishes.
+    pub fn export_graph(
+        &mut self,
+        name: impl Into<String>,
+        options: GraphExportOptions,
+    ) -> Result<GraphArtifact, StataError> {
+        let method = RequestMethod::ExportGraph {
+            name: name.into(),
+            options,
+        };
+        match self.graph_request(method)? {
+            ResponseResult::GraphExport { artifact } => Ok(artifact),
+            _ => unreachable!("graph reply was checked by the reader"),
+        }
+    }
+
+    /// Export to a caller-owned path, resolved relative to the Rust host.
+    ///
+    /// The parent directory must exist outside the managed store.
+    /// The destination must not exist.
+    /// The file remains after shutdown. The options determine the file format.
+    pub fn export_graph_to(
+        &mut self,
+        name: impl Into<String>,
+        options: GraphExportOptions,
+        destination: impl AsRef<Path>,
+    ) -> Result<GraphArtifact, StataError> {
+        self.export_graph(name, options)?
+            .persist(destination.as_ref(), &self.shared.graph_root)
+            .map_err(|error| StataError::GraphFile(error.into()))
+    }
+
+    fn graph_request(&mut self, method: RequestMethod) -> Result<ResponseResult, StataError> {
+        if self.worker.is_none() {
+            return Err(StataError::Closed);
+        }
+        let start = Instant::now();
+        let timeout = self.config.request_timeout;
+        let export = matches!(method, RequestMethod::ExportGraph { .. });
+        let reply = Arc::new(OnceLock::new());
+        {
+            let mut state = self.shared.lock();
+            state.ensure_open()?;
+            if state.active.is_some() {
+                return Err(StataError::Busy);
+            }
+            let id = state.allocate_id()?;
+            self.shared
+                .send(&mut state, id, method, remaining(start, timeout))?;
+            state.active = Some(ActiveTask {
+                id,
+                operation: ActiveOperation::Graph {
+                    reply: Arc::clone(&reply),
+                    export,
+                    expired: false,
+                },
+            });
+        }
+        let operation = "waiting for Stata graphics";
+        self.shared.wait(start, timeout, operation, |state| {
+            if let Some(result) = reply.get() {
+                return Some(result.clone());
+            }
+            if remaining(start, timeout).is_zero()
+                && let Some(ActiveTask {
+                    operation: ActiveOperation::Graph { expired, .. },
+                    ..
+                }) = &mut state.active
+            {
+                *expired = true;
+            }
+            None
+        })
     }
 
     /// Retrieve the most recently submitted task, even after it finishes.
@@ -365,13 +471,14 @@ impl StataTask {
                     return Some(Err(error));
                 }
                 match &state.active {
-                    Some(active) if active.id == self.id && active.started => {
-                        Some(self.shared.send_control(
-                            state,
-                            ControlKind::Interrupt(self.id),
-                            remaining(start, timeout),
-                        ))
-                    }
+                    Some(ActiveTask {
+                        id,
+                        operation: ActiveOperation::Execute { started: true, .. },
+                    }) if *id == self.id => Some(self.shared.send_control(
+                        state,
+                        ControlKind::Interrupt(self.id),
+                        remaining(start, timeout),
+                    )),
                     Some(active) if active.id == self.id => None,
                     _ => Some(Err(StataError::TaskFinished)),
                 }
@@ -504,7 +611,14 @@ impl Shared {
     fn finish(&self, state: &mut State, error: StataError) {
         if state.failure.is_none() {
             if let Some(active) = state.active.take() {
-                let _ = active.result.set(Err(error.clone()));
+                match active.operation {
+                    ActiveOperation::Execute { result, .. } => {
+                        let _ = result.set(Err(error.clone()));
+                    }
+                    ActiveOperation::Graph { reply, .. } => {
+                        let _ = reply.set(Err(error.clone()));
+                    }
+                }
             }
             state.controls.clear();
             state.sender.close();
@@ -516,16 +630,17 @@ impl Shared {
     fn dispatch(&self, state: &mut State, message: WorkerMessage) -> Result<(), StataError> {
         match message {
             WorkerMessage::Event(event) => match event.event {
-                EventKind::TaskStarted { task_id } => {
-                    let active = state
-                        .active
-                        .as_mut()
-                        .filter(|active| active.id == task_id && !active.started)
-                        .ok_or_else(|| {
-                            StataError::Protocol(format!("unexpected start for task {task_id}"))
-                        })?;
-                    active.started = true;
-                }
+                EventKind::TaskStarted { task_id } => match state.active.as_mut() {
+                    Some(ActiveTask {
+                        id,
+                        operation: ActiveOperation::Execute { started, .. },
+                    }) if *id == task_id && !*started => *started = true,
+                    _ => {
+                        return Err(StataError::Protocol(format!(
+                            "unexpected start for task {task_id}"
+                        )));
+                    }
+                },
                 EventKind::Ready { .. } => {
                     return Err(StataError::Protocol("duplicate Ready event".into()));
                 }
@@ -533,27 +648,60 @@ impl Shared {
             WorkerMessage::Response(response) => {
                 let id = response.id;
                 if state.active.as_ref().is_some_and(|active| active.id == id) {
-                    let result = match response.result {
-                        ResponseResult::Execution {
-                            task_id,
-                            return_code,
-                            output,
-                        } if task_id == id => Ok(StataResult {
-                            return_code,
-                            output,
-                        }),
-                        ResponseResult::Error { code, message } => {
-                            Err(StataError::WorkerRejected { code, message })
+                    // Keep the operation registered if the reply is invalid so
+                    // the reader can still wake its waiter with the protocol error.
+                    let active = state.active.as_ref().unwrap();
+                    match &active.operation {
+                        ActiveOperation::Execute { result, .. } => {
+                            let execution = match response.result {
+                                ResponseResult::Execution {
+                                    task_id,
+                                    return_code,
+                                    output,
+                                } if task_id == id => Ok(StataResult {
+                                    return_code,
+                                    output,
+                                }),
+                                ResponseResult::Error { code, message } => {
+                                    Err(StataError::WorkerRejected { code, message })
+                                }
+                                _ => return Err(invalid_reply(id, "execution")),
+                            };
+                            let _ = result.set(execution);
                         }
-                        _ => {
-                            return Err(StataError::Protocol(format!(
-                                "invalid execution reply for request {id}"
-                            )));
+                        ActiveOperation::Graph {
+                            reply,
+                            export,
+                            expired,
+                        } => {
+                            let graph_result = match response.result {
+                                result @ ResponseResult::GraphList { .. } if !export => Ok(result),
+                                ResponseResult::GraphExport { artifact } if *export => {
+                                    let path = &artifact.path;
+                                    if !artifact.managed
+                                        || !path.starts_with(&self.graph_root)
+                                        || path.parent().and_then(Path::parent)
+                                            != Some(&self.graph_root)
+                                        || path
+                                            .components()
+                                            .any(|part| part == std::path::Component::ParentDir)
+                                    {
+                                        return Err(invalid_reply(id, "graph artifact"));
+                                    }
+                                    if *expired {
+                                        let _ = fs::remove_file(path);
+                                    }
+                                    Ok(ResponseResult::GraphExport { artifact })
+                                }
+                                ResponseResult::Error { code, message } => {
+                                    Err(StataError::WorkerRejected { code, message })
+                                }
+                                _ => return Err(invalid_reply(id, "graphics")),
+                            };
+                            let _ = reply.set(graph_result);
                         }
-                    };
-                    if let Some(active) = state.active.take() {
-                        let _ = active.result.set(result);
                     }
+                    state.active = None;
                 } else if let Some(control) = state.controls.remove(&id) {
                     let result = match (control.kind, response.result) {
                         (
@@ -582,6 +730,10 @@ impl Shared {
         self.changed.notify_all();
         Ok(())
     }
+}
+
+fn invalid_reply(id: RequestId, operation: &str) -> StataError {
+    StataError::Protocol(format!("invalid {operation} reply for request {id}"))
 }
 
 fn read_messages(mut receiver: StataWorkerReceiver, shared: &Shared) {

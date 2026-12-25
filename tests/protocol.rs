@@ -126,3 +126,33 @@ fn reject_invalid_json() {
 
     assert!(result.is_err());
 }
+
+#[test]
+fn graph_messages_use_protocol_one_and_only_send_metadata() {
+    let request: Request = serde_json::from_value(json!({
+        "version": 1, "id": 2, "method": "export_graph", "params": {"name": "g1"}
+    }))
+    .unwrap();
+    let RequestMethod::ExportGraph { name, options } = request.method else {
+        panic!("expected graph export");
+    };
+    assert_eq!(name, "g1");
+    assert_eq!(options, stata_bridge::GraphExportOptions::default());
+
+    let wire = json!({
+        "kind": "response",
+        "message": {
+            "version": 1, "id": 2, "type": "graph_export",
+            "data": {"artifact": {
+                "graph": {"name": "g1"},
+                "format": "svg",
+                "mime_type": "image/svg+xml",
+                "size_bytes": 400,
+                "path": "/local/graph.svg",
+                "managed": true
+            }}
+        }
+    });
+    let reply: WorkerMessage = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(reply).unwrap(), wire);
+}

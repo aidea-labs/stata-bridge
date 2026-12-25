@@ -21,8 +21,10 @@ pub mod protocol;
 pub mod ipc;
 
 pub mod error;
+pub mod graphics;
 
 pub use error::StataError;
+pub use graphics::{GraphArtifact, GraphExportOptions, GraphFormat, GraphInfo};
 pub use runtime::StataResult;
 pub use session::{StataSession, StataSessionConfig, StataTask};
 pub use worker::StataWorkerConfig;
