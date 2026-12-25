@@ -33,4 +33,18 @@ impl StataLoader {
                 .is_ok()
         }
     }
+
+    /// Resolve a native function from the Stata library.
+    ///
+    /// # Safety
+    /// The caller must ensure that T matches the actual
+    /// native symbol type and calling convention.
+    pub unsafe fn get_symbol<T>(
+        &self,
+        name: &[u8],
+    ) -> Result<libloading::Symbol<'_, T>, libloading::Error> {
+        unsafe {
+            self.library.get::<T>(name)
+        }
+    }
 }

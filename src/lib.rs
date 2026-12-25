@@ -8,3 +8,6 @@ pub mod loader;
 
 // Stata session management.
 pub mod session;
+
+// Native Stata foreign function interfaces.
+pub mod ffi;
