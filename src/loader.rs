@@ -24,4 +24,13 @@ impl StataLoader {
         // Return the loader instance.
         Ok(Self { library })
     }
+
+    /// Check whether a symbol exists in the loaded library.
+    pub fn has_symbol(&self, name: &str) -> bool {
+        unsafe {
+            self.library
+                .get::<*const std::ffi::c_void>(name.as_bytes())
+                .is_ok()
+        }
+    }
 }
