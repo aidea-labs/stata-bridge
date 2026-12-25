@@ -1,19 +1,66 @@
-use std::io;
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-/// Manages an independent Stata worker process.
+use crate::ipc::write_message;
+use crate::protocol::{
+    Event, EventKind, PROTOCOL_VERSION, Request, RequestId, Response, WorkerMessage,
+};
+
+/// Manages an independent Stata worker process and its JSON Lines connection.
 pub struct StataWorker {
-    /// Handle to the child process.
     child: Child,
+    sender: StataWorkerSender,
+    receiver: StataWorkerReceiver,
+}
+
+/// The sending half of a worker connection, borrowed through [StataWorker::split_io].
+pub struct StataWorkerSender {
+    input: Option<ChildStdin>,
+}
+
+/// The receiving half of a worker connection, borrowed through [StataWorker::split_io].
+pub struct StataWorkerReceiver {
+    output: BufReader<ChildStdout>,
+    partial: Vec<u8>,
+    pending: VecDeque<WorkerMessage>,
 }
 
 impl StataWorker {
-    /// Spawn a new Stata worker process.
+    /// Spawn a new Stata worker with piped stdin and stdout and inherited stderr.
     pub fn spawn(worker_path: &Path) -> io::Result<Self> {
-        let child = Command::new(worker_path).spawn()?;
+        Self::spawn_command(&mut Command::new(worker_path))
+    }
 
-        Ok(Self { child })
+    /// Spawn a configured command as a worker, replacing its stdio settings.
+    ///
+    /// This allows setting the child's environment and working directory.
+    pub fn spawn_command(command: &mut Command) -> io::Result<Self> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let worker = Self {
+            sender: StataWorkerSender {
+                input: child.stdin.take(),
+            },
+            receiver: StataWorkerReceiver {
+                output: BufReader::new(child.stdout.take().expect("piped worker stdout")),
+                partial: Vec::new(),
+                pending: VecDeque::new(),
+            },
+            child,
+        };
+        // The worker owns the process before pipe setup, so Drop reaps it
+        // if either setup step fails.
+        set_nonblocking(worker.sender.input.as_ref().expect("piped worker stdin"))?;
+        set_nonblocking(worker.receiver.output.get_ref())?;
+        Ok(worker)
     }
 
     /// Return the worker process ID.
@@ -21,9 +68,78 @@ impl StataWorker {
         self.child.id()
     }
 
-    /// Wait for the worker process to exit.
+    /// Borrow independent sending and receiving halves for use on scoped threads.
+    ///
+    /// Keep one receiver per connection. Match responses by request ID, and
+    /// use a unique request ID within the connection for each new request.
+    pub fn split_io(&mut self) -> (&mut StataWorkerSender, &mut StataWorkerReceiver) {
+        (&mut self.sender, &mut self.receiver)
+    }
+
+    /// Send a request with a write timeout.
+    pub fn send_request(&mut self, request: &Request, timeout: Duration) -> io::Result<()> {
+        self.sender.send_request(request, timeout)
+    }
+
+    /// Receive the next event or response, or return None on clean EOF.
+    pub fn receive_message(&mut self, timeout: Duration) -> io::Result<Option<WorkerMessage>> {
+        self.receiver.receive_message(timeout)
+    }
+
+    /// Wait for the response to a particular request, preserving other messages.
+    pub fn receive_response(&mut self, id: RequestId, timeout: Duration) -> io::Result<Response> {
+        self.receiver.receive_response(id, timeout)
+    }
+
+    /// Wait for a Ready event and verify that it identifies this worker.
+    pub fn wait_ready(&mut self, timeout: Duration) -> io::Result<Event> {
+        let message = self.receiver.receive_matching(timeout, |message| {
+            matches!(
+                message,
+                WorkerMessage::Event(Event {
+                    event: EventKind::Ready { .. },
+                    ..
+                })
+            )
+        })?;
+        let WorkerMessage::Event(event) = message else {
+            unreachable!("matched a Ready event");
+        };
+        if !matches!(event.event, EventKind::Ready { pid } if pid == self.pid()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Ready event does not identify the spawned worker",
+            ));
+        }
+        Ok(event)
+    }
+
+    /// Close the request pipe, signaling EOF to the worker.
+    pub fn close_input(&mut self) {
+        self.sender.input.take();
+    }
+
+    /// Close the request pipe and wait for the worker process to exit.
+    ///
+    /// Read any outstanding responses first so the child can finish writing.
+    /// Use [Self::wait_timeout] when process exit needs a deadline.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.close_input();
         self.child.wait()
+    }
+
+    /// Close the request pipe and wait up to the given timeout for process exit.
+    ///
+    /// A timeout leaves the process available for a later wait or termination.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
+        self.close_input();
+        let deadline = Deadline::new(timeout);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(deadline.remaining()?.min(Duration::from_millis(10)));
+        }
     }
 
     /// Force the worker to exit and reap the child process.
@@ -32,19 +148,237 @@ impl StataWorker {
     /// Forced termination discards the worker's in-memory Stata state.
     pub fn terminate(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.child.try_wait()? {
+            self.close_input();
             return Ok(status);
         }
         if let Err(error) = self.child.kill() {
             // The worker may have exited between try_wait and kill.
-            return self.child.try_wait()?.ok_or(error);
+            let status = self.child.try_wait()?.ok_or(error)?;
+            self.close_input();
+            return Ok(status);
         }
-        self.child.wait()
+        self.wait()
     }
 }
 
 impl Drop for StataWorker {
     fn drop(&mut self) {
-        // Terminate and reap the worker process.
         let _ = self.terminate();
+    }
+}
+
+impl StataWorkerSender {
+    /// Send a JSON Lines request, returning TimedOut if the pipe stalls.
+    ///
+    /// A failed partial write closes stdin to avoid sending another request
+    /// on the same line. A timeout before any bytes are written leaves it open.
+    /// A write failure does not establish whether the worker acted on a request.
+    pub fn send_request(&mut self, request: &Request, timeout: Duration) -> io::Result<()> {
+        if request.version != PROTOCOL_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported request protocol version",
+            ));
+        }
+        let pipe = self
+            .input
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "worker stdin is closed"))?;
+        let mut writer = TimedWriter {
+            pipe,
+            deadline: Deadline::new(timeout),
+            started: false,
+        };
+        let result = write_message(&mut writer, request);
+        if let Err(error) = &result
+            && (writer.started || error.kind() != io::ErrorKind::TimedOut)
+        {
+            self.input.take();
+        }
+        result
+    }
+}
+
+impl StataWorkerReceiver {
+    /// Receive the next event or response, or return None on clean EOF.
+    ///
+    /// A timeout preserves partially read input for the next call.
+    pub fn receive_message(&mut self, timeout: Duration) -> io::Result<Option<WorkerMessage>> {
+        if let Some(message) = self.pending.pop_front() {
+            return Ok(Some(message));
+        }
+        self.read_message(&Deadline::new(timeout))
+    }
+
+    /// Wait for the response to a request, leaving other responses and events
+    /// available for later calls. EOF before the response is an error.
+    pub fn receive_response(&mut self, id: RequestId, timeout: Duration) -> io::Result<Response> {
+        let message = self.receive_matching(
+            timeout,
+            |message| matches!(message, WorkerMessage::Response(response) if response.id == id),
+        )?;
+        let WorkerMessage::Response(response) = message else {
+            unreachable!("matched a response");
+        };
+        Ok(response)
+    }
+
+    fn receive_matching(
+        &mut self,
+        timeout: Duration,
+        matches: impl Fn(&WorkerMessage) -> bool,
+    ) -> io::Result<WorkerMessage> {
+        if let Some(index) = self.pending.iter().position(&matches) {
+            return Ok(self.pending.remove(index).expect("pending message index"));
+        }
+        let deadline = Deadline::new(timeout);
+        loop {
+            let message = self.read_message(&deadline)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "worker exited or closed stdout",
+                )
+            })?;
+            if matches(&message) {
+                return Ok(message);
+            }
+            self.pending.push_back(message);
+            deadline.remaining()?;
+        }
+    }
+
+    fn read_message(&mut self, deadline: &Deadline) -> io::Result<Option<WorkerMessage>> {
+        let fd = self.output.get_ref().as_raw_fd();
+        loop {
+            let data = match self.output.fill_buf() {
+                Ok(data) => data,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    deadline.poll(fd, libc::POLLIN)?;
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    deadline.remaining()?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if data.is_empty() {
+                if self.partial.is_empty() {
+                    return Ok(None);
+                }
+                self.partial.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "worker stdout closed mid-message",
+                ));
+            }
+            let newline = data.iter().position(|byte| *byte == b'\n');
+            let count = newline.map_or(data.len(), |index| index + 1);
+            self.partial.extend_from_slice(&data[..count]);
+            self.output.consume(count);
+            if newline.is_some() {
+                let result = serde_json::from_slice(&self.partial);
+                self.partial.clear();
+                let message =
+                    result.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let version = match &message {
+                    WorkerMessage::Event(event) => event.version,
+                    WorkerMessage::Response(response) => response.version,
+                };
+                if version != PROTOCOL_VERSION {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsupported worker protocol version {version}"),
+                    ));
+                }
+                return Ok(Some(message));
+            }
+            deadline.remaining()?;
+        }
+    }
+}
+
+fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
+    let fd = pipe.as_raw_fd();
+    // Only the parent's end of each pipe is configured here.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct Deadline {
+    start: Instant,
+    timeout: Duration,
+}
+
+impl Deadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            timeout,
+        }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.timeout.saturating_sub(self.start.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "worker operation timed out",
+            ));
+        }
+        Ok(remaining)
+    }
+
+    fn poll(&self, fd: RawFd, events: libc::c_short) -> io::Result<()> {
+        let mut descriptor = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        loop {
+            let millis = self.remaining()?.as_millis().clamp(1, i32::MAX as u128) as i32;
+            match unsafe { libc::poll(&mut descriptor, 1, millis) } {
+                n if n > 0 => return Ok(()),
+                0 => continue,
+                _ => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct TimedWriter<'a> {
+    pipe: &'a mut ChildStdin,
+    deadline: Deadline,
+    started: bool,
+}
+
+impl Write for TimedWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        loop {
+            self.deadline.remaining()?;
+            match self.pipe.write(data) {
+                Ok(written) => {
+                    self.started |= written > 0;
+                    return Ok(written);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.deadline.poll(self.pipe.as_raw_fd(), libc::POLLOUT)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pipe.flush()
     }
 }

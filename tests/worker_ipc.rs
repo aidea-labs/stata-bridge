@@ -1,0 +1,393 @@
+#![cfg(target_os = "macos")]
+
+use std::env;
+use std::fs;
+use std::io;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use stata_bridge::protocol::*;
+use stata_bridge::worker::StataWorker;
+
+const TIMEOUT: Duration = Duration::from_secs(8);
+const SHORT_TIMEOUT: Duration = Duration::from_millis(100);
+
+fn start(directory: &Path) -> StataWorker {
+    let app = env::var_os("STATA_APP_PATH")
+        .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into());
+    let mut worker = StataWorker::spawn_command(
+        Command::new(env!("CARGO_BIN_EXE_stata-worker"))
+            .env("STATA_APP_PATH", app)
+            .current_dir(directory),
+    )
+    .unwrap();
+    let ready = worker.wait_ready(TIMEOUT).unwrap();
+    assert!(matches!(ready.event, EventKind::Ready { pid } if pid == worker.pid()));
+    worker
+}
+
+fn request(id: RequestId, method: RequestMethod) -> Request {
+    Request {
+        version: PROTOCOL_VERSION,
+        id,
+        method,
+    }
+}
+
+fn send(worker: &mut StataWorker, id: RequestId, method: RequestMethod) {
+    worker.send_request(&request(id, method), TIMEOUT).unwrap();
+}
+
+fn result(worker: &mut StataWorker, id: RequestId) -> ResponseResult {
+    worker.receive_response(id, TIMEOUT).unwrap().result
+}
+
+fn start_task(worker: &mut StataWorker, id: RequestId, task_id: TaskId, command: &str) {
+    send(
+        worker,
+        id,
+        RequestMethod::Execute {
+            task_id,
+            command: command.into(),
+        },
+    );
+    assert!(matches!(
+        worker.receive_message(TIMEOUT).unwrap(),
+        Some(WorkerMessage::Event(Event {
+            version: PROTOCOL_VERSION,
+            event: EventKind::TaskStarted { task_id: started },
+        })) if started == task_id
+    ));
+}
+
+fn finish(worker: &mut StataWorker) {
+    assert!(worker.wait_timeout(TIMEOUT).unwrap().success());
+    assert!(worker.receive_message(TIMEOUT).unwrap().is_none());
+}
+
+fn shutdown(worker: &mut StataWorker, id: RequestId) {
+    send(worker, id, RequestMethod::Shutdown);
+    assert!(matches!(
+        result(worker, id),
+        ResponseResult::ShutdownAccepted
+    ));
+    finish(worker);
+}
+
+fn assert_error(result: ResponseResult, expected: &str) {
+    assert!(
+        matches!(&result, ResponseResult::Error { code, .. } if code == expected),
+        "expected {expected}, got {result:?}"
+    );
+}
+
+fn assert_display(worker: &mut StataWorker, id: RequestId, expected_task: TaskId) {
+    let result = result(worker, id);
+    assert!(
+        matches!(&result, ResponseResult::Execution {
+            task_id, return_code: 0, output,
+        } if *task_id == expected_task && output.lines().any(|line| line.trim() == "2")),
+        "expected display result 2, got {result:?}"
+    );
+    println!("display result: {result:?}");
+}
+
+#[test]
+#[ignore = "requires STATA_APP_PATH and a licensed Stata installation"]
+fn responds_during_execution_and_interrupts_only_matching_task() {
+    // macOS gives each test process a unique PID. The fixture removes its
+    // directory even when an assertion times out.
+    struct TestDirectory(std::path::PathBuf);
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = env::temp_dir().join(format!("stata-bridge-ipc-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let directory = TestDirectory(path);
+    fs::write(
+        directory.0.join("long-task.do"),
+        r#"file open ready using "task-started", write text
+file write ready "ready"
+file close ready
+forvalues i = 1/350 {
+    sleep 100
+}
+display "long-task completed"
+"#,
+    )
+    .unwrap();
+
+    let mut worker = start(&directory.0);
+    send(&mut worker, 1, RequestMethod::Interrupt { task_id: 100 });
+    assert_error(result(&mut worker, 1), "task_not_active");
+    start_task(&mut worker, 2, 100, "display 1+1");
+    assert_display(&mut worker, 2, 100);
+
+    let started = Instant::now();
+    start_task(&mut worker, 3, 200, "do long-task.do");
+    let marker = directory.0.join("task-started");
+    while !matches!(fs::read_to_string(&marker).as_deref(), Ok("ready")) {
+        assert!(started.elapsed() < TIMEOUT, "native task never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    send(&mut worker, 4, RequestMethod::Interrupt { task_id: 100 });
+    assert_error(result(&mut worker, 4), "task_not_active");
+    send(&mut worker, 5, RequestMethod::Ping);
+    assert!(matches!(result(&mut worker, 5), ResponseResult::Pong));
+    send(
+        &mut worker,
+        6,
+        RequestMethod::Execute {
+            task_id: 300,
+            command: "display 999".into(),
+        },
+    );
+    assert_error(result(&mut worker, 6), "worker_busy");
+
+    let response = thread::scope(|scope| {
+        let (sender, receiver) = worker.split_io();
+        scope.spawn(move || {
+            sender
+                .send_request(&request(7, RequestMethod::Ping), TIMEOUT)
+                .unwrap();
+            sender
+                .send_request(
+                    &request(8, RequestMethod::Interrupt { task_id: 200 }),
+                    TIMEOUT,
+                )
+                .unwrap();
+        });
+        receiver.receive_response(3, TIMEOUT).unwrap()
+    });
+    assert!(matches!(result(&mut worker, 7), ResponseResult::Pong));
+    assert!(matches!(
+        result(&mut worker, 8),
+        ResponseResult::InterruptAccepted { task_id: 200 }
+    ));
+    let response = response.result;
+    let elapsed = started.elapsed();
+    println!("interrupted task in {elapsed:.3?}: {response:?}");
+    assert!(elapsed < Duration::from_secs(35));
+    assert!(matches!(&response, ResponseResult::Execution {
+        task_id: 200, return_code: 1, output,
+    } if output.to_ascii_lowercase().contains("--break--")
+        && !output.lines().any(|line| line.trim() == "long-task completed")));
+
+    send(&mut worker, 9, RequestMethod::Interrupt { task_id: 200 });
+    assert_error(result(&mut worker, 9), "task_not_active");
+    send(
+        &mut worker,
+        10,
+        RequestMethod::Execute {
+            task_id: 200,
+            command: "display 999".into(),
+        },
+    );
+    assert_error(result(&mut worker, 10), "duplicate_task_id");
+    start_task(&mut worker, 11, 300, "display 1+1");
+    assert_display(&mut worker, 11, 300);
+    shutdown(&mut worker, 12);
+}
+
+#[test]
+#[ignore = "requires STATA_APP_PATH and a licensed Stata installation"]
+fn isolates_native_stdout_and_drains_task_on_eof() {
+    let mut worker = start(&env::temp_dir());
+    start_task(
+        &mut worker,
+        1,
+        100,
+        "file open native using \"/dev/stdout\", write text append",
+    );
+    assert!(matches!(
+        result(&mut worker, 1),
+        ResponseResult::Execution { return_code: 0, .. }
+    ));
+    start_task(
+        &mut worker,
+        2,
+        101,
+        "file write native \"native-stdout\" _n",
+    );
+    assert!(matches!(
+        result(&mut worker, 2),
+        ResponseResult::Execution { return_code: 0, .. }
+    ));
+    start_task(&mut worker, 3, 102, "file close native");
+    worker.close_input();
+
+    let result = result(&mut worker, 3);
+    assert!(
+        matches!(
+            result,
+            ResponseResult::Execution {
+                task_id: 102,
+                return_code: 0,
+                ..
+            }
+        ),
+        "unexpected native file close result: {result:?}"
+    );
+    finish(&mut worker);
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn preserves_data_and_isolates_workers() {
+    let mut first = start(&env::temp_dir());
+    let mut second = start(&env::temp_dir());
+    assert_ne!(first.pid(), second.pid());
+
+    for (worker, observations, value) in [(&mut first, 3, 42), (&mut second, 1, 99)] {
+        start_task(worker, 1, 100, &format!("set obs {observations}"));
+        assert!(matches!(
+            result(worker, 1),
+            ResponseResult::Execution { return_code: 0, .. }
+        ));
+        start_task(worker, 2, 200, &format!("generate x = {value}"));
+        assert!(matches!(
+            result(worker, 2),
+            ResponseResult::Execution { return_code: 0, .. }
+        ));
+    }
+
+    for (worker, expected) in [(&mut first, "3 42"), (&mut second, "1 99")] {
+        start_task(worker, 3, 300, r#"display _N " " x[1]"#);
+        let response = result(worker, 3);
+        assert!(
+            matches!(&response, ResponseResult::Execution { return_code: 0, output, .. }
+                if output.lines().any(|line| line.trim() == expected)),
+            "expected {expected}, got {response:?}"
+        );
+        println!("worker {} kept data {expected}", worker.pid());
+        shutdown(worker, 4);
+    }
+}
+
+fn fixture(after_ready: &str) -> StataWorker {
+    let script = format!(
+        r#"printf '{{"kind":"event","message":{{"version":1,"event":"ready","data":{{"pid":%s}}}}}}\n' "$$"
+{after_ready}
+"#
+    );
+    let mut worker =
+        StataWorker::spawn_command(Command::new("/bin/sh").args(["-c", &script])).unwrap();
+    worker.wait_ready(TIMEOUT).unwrap();
+    worker
+}
+
+#[test]
+fn reports_unexpected_worker_exit() {
+    let mut worker = fixture("IFS= read -r request; exit 17");
+    send(&mut worker, 1, RequestMethod::Ping);
+    let error = worker.receive_response(1, TIMEOUT).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    let status = worker.wait_timeout(TIMEOUT).unwrap();
+    assert_eq!(status.code(), Some(17));
+    assert!(worker.receive_message(TIMEOUT).unwrap().is_none());
+    assert_eq!(
+        worker
+            .send_request(&request(2, RequestMethod::Ping), TIMEOUT)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn preserves_partial_frame_on_timeout_and_checks_version() {
+    let mut worker = fixture(
+        r#"printf '{"kind":"response",'
+IFS= read -r request
+printf '"message":{"version":1,"id":1,"type":"pong"}}\n'
+printf '{"kind":"response","message":{"version":2,"id":2,"type":"pong"}}\n'
+printf '{"kind":"response",'
+"#,
+    );
+    assert_eq!(
+        worker.receive_message(SHORT_TIMEOUT).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    send(&mut worker, 1, RequestMethod::Ping);
+    assert!(matches!(result(&mut worker, 1), ResponseResult::Pong));
+    assert_eq!(
+        worker.receive_response(2, TIMEOUT).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        worker.receive_message(TIMEOUT).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    finish(&mut worker);
+}
+
+#[test]
+fn times_out_when_worker_stops_reading_requests() {
+    let mut worker = fixture("exec /bin/sleep 15");
+    let oversized = request(
+        1,
+        RequestMethod::Execute {
+            task_id: 100,
+            command: "x".repeat(1_000_000),
+        },
+    );
+    assert_eq!(
+        worker
+            .send_request(&oversized, Duration::from_secs(1))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(
+        worker
+            .send_request(&request(2, RequestMethod::Ping), TIMEOUT)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn drop_and_terminate_reap_worker_processes() {
+    let (done, complete) = mpsc::channel();
+    thread::spawn(move || {
+        let mut terminated = fixture("exec /bin/sleep 15");
+        let dropped = fixture("exec /bin/sleep 15");
+        let terminated_pid = terminated.pid();
+        let dropped_pid = dropped.pid();
+
+        assert_eq!(
+            terminated.wait_timeout(SHORT_TIMEOUT).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let status = terminated.terminate().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert_eq!(terminated.terminate().unwrap(), status);
+        assert_eq!(terminated.wait().unwrap(), status);
+        drop(dropped);
+        done.send((terminated_pid, dropped_pid)).unwrap();
+    });
+    let (terminated_pid, dropped_pid) = complete.recv_timeout(TIMEOUT).unwrap();
+
+    for pid in [terminated_pid, dropped_pid] {
+        let mut status = 0;
+        // A dead but unreaped child would still be returned by waitpid.
+        assert_eq!(
+            unsafe { libc::waitpid(pid.try_into().unwrap(), &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        println!("worker {pid} reaped; parent is still running");
+    }
+}

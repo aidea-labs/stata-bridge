@@ -6,7 +6,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Unique identifier of a request within a worker connection.
 pub type RequestId = u64;
 
-/// Unique identifier of an execution task.
+/// Unique identifier of an execution task within a worker connection.
 pub type TaskId = u64;
 
 /// Request sent from the host to a Stata worker.
@@ -50,10 +50,12 @@ pub enum ResponseResult {
         return_code: i32,
         output: String,
     },
+    /// A break was requested. The task still reports its own execution result.
     InterruptAccepted {
         task_id: TaskId,
     },
     Pong,
+    /// The worker stopped accepting requests and will finish any admitted task.
     ShutdownAccepted,
     Error {
         code: String,
@@ -75,8 +77,13 @@ pub struct Event {
 #[serde(tag = "event", content = "data")]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
-    Ready { pid: u32 },
-    TaskStarted { task_id: TaskId },
+    Ready {
+        pid: u32,
+    },
+    /// The worker is about to enter the native command.
+    TaskStarted {
+        task_id: TaskId,
+    },
 }
 
 /// Message sent from the worker to the host.
