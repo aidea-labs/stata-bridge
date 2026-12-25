@@ -24,8 +24,18 @@ pub struct Request {
 #[serde(tag = "method", content = "params")]
 #[serde(rename_all = "snake_case")]
 pub enum RequestMethod {
-    Execute { task_id: TaskId, command: String },
-    Interrupt { task_id: TaskId },
+    Execute {
+        task_id: TaskId,
+        command: String,
+    },
+    /// Opt in to OutputChunk events before the normal Execution reply.
+    ExecuteStreaming {
+        task_id: TaskId,
+        command: String,
+    },
+    Interrupt {
+        task_id: TaskId,
+    },
     Shutdown,
     Ping,
 }
@@ -84,6 +94,8 @@ pub enum EventKind {
     TaskStarted {
         task_id: TaskId,
     },
+    /// Incremental command output, sequenced from zero within each task.
+    OutputChunk(OutputChunk),
 }
 
 /// Message sent from the worker to the host.
@@ -94,3 +106,15 @@ pub enum WorkerMessage {
     Response(Response),
     Event(Event),
 }
+
+/// One UTF-8 segment of a streaming command's output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputChunk {
+    pub task_id: TaskId,
+    pub sequence: u64,
+    pub output: String,
+}
+
+pub(crate) const MAX_CHUNK_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_STREAM_CHUNKS: u64 = 65_536;

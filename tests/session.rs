@@ -499,3 +499,388 @@ printf '%s\n' '{"kind":"response","message":{"version":1,"id":4,"type":"shutdown
         session.shutdown().unwrap();
     });
 }
+
+fn collect_live_output(output: &mut stata_bridge::StataOutput) -> String {
+    let mut sequence = 0;
+    let mut combined = String::new();
+    while let Some(chunk) = output.next_chunk_timeout(LIMIT).unwrap() {
+        assert_eq!(chunk.sequence, sequence);
+        sequence += 1;
+        combined.push_str(&chunk.output);
+    }
+    combined
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn streams_ordered_unicode_while_stata_waits_for_the_consumer() {
+    let directory = Directory::new();
+    fs::write(
+        directory.0.join("stream.do"),
+        r#"
+quietly {
+    noisily display ("第一" + "行") _continue
+    forvalues i = 1/120 {
+        capture confirm file "release-first"
+        if _rc == 0 continue, break
+        sleep 50
+    }
+    confirm file "release-first"
+    noisily display "・第二段"
+    noisily display "第三行"
+    forvalues i = 1/120 {
+        capture confirm file "release-second"
+        if _rc == 0 continue, break
+        sleep 50
+    }
+    confirm file "release-second"
+    noisily display "最后一行"
+}
+"#,
+    )
+    .unwrap();
+    let mut session = StataSession::spawn(&native_worker(&directory.0), config()).unwrap();
+    let start = Instant::now();
+    let (task, mut output) = session.execute_streaming("do stream.do").unwrap();
+    let mut seen = String::new();
+    let mut sequence = 0;
+    for (marker, release) in [("第一行", "release-first"), ("第三行", "release-second")] {
+        while !seen.contains(marker) {
+            let chunk = output
+                .next_chunk_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap_or_else(|| panic!("stream ended early: {:?}", task.wait()));
+            assert_eq!(chunk.task_id, task.id());
+            assert_eq!(chunk.sequence, sequence);
+            sequence += 1;
+            seen.push_str(&chunk.output);
+        }
+        println!("{marker} arrived after {:?}", start.elapsed());
+        assert!(matches!(
+            task.wait_timeout(SHORT),
+            Err(StataError::Timeout(_))
+        ));
+        fs::write(directory.0.join(release), "").unwrap();
+    }
+    while let Some(chunk) = output.next_chunk().unwrap() {
+        assert_eq!(chunk.sequence, sequence);
+        sequence += 1;
+        seen.push_str(&chunk.output);
+    }
+    assert_eq!(
+        seen.matches("第一行・第二段\n第三行\n最后一行\n").count(),
+        1,
+        "{seen}"
+    );
+    assert_eq!(seen, successful(task.wait().unwrap()));
+    assert_eq!(seen, successful(session.execute("do stream.do").unwrap()));
+    session.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn interrupts_while_streaming_and_isolates_sessions() {
+    let first_dir = Directory::new();
+    let second_dir = Directory::new();
+    for (directory, marker) in [(&first_dir, "first-only"), (&second_dir, "second-only")] {
+        fs::write(
+            directory.0.join("stream.do"),
+            format!("display \"{marker}\"\nforvalues i=1/350 {{\n sleep 100\n}}\n"),
+        )
+        .unwrap();
+    }
+
+    let mut first = StataSession::spawn(&native_worker(&first_dir.0), config()).unwrap();
+    let mut second = StataSession::spawn(&native_worker(&second_dir.0), config()).unwrap();
+    let start = Instant::now();
+    let (first_task, mut first_output) = first.execute_streaming("do stream.do").unwrap();
+    let (second_task, mut second_output) = second.execute_streaming("do stream.do").unwrap();
+
+    for (task, output, marker, other) in [
+        (&first_task, &mut first_output, "first-only", "second-only"),
+        (
+            &second_task,
+            &mut second_output,
+            "second-only",
+            "first-only",
+        ),
+    ] {
+        let mut sequence = 0;
+        let mut seen = String::new();
+        while !seen.lines().any(|line| line == marker) {
+            let chunk = output.next_chunk().unwrap().unwrap();
+            assert_eq!(chunk.task_id, task.id());
+            assert_eq!(chunk.sequence, sequence);
+            sequence += 1;
+            seen.push_str(&chunk.output);
+        }
+        task.interrupt().unwrap();
+        while let Some(chunk) = output.next_chunk().unwrap() {
+            assert_eq!(chunk.sequence, sequence);
+            sequence += 1;
+            seen.push_str(&chunk.output);
+        }
+        let result = task.wait().unwrap();
+        assert_eq!(result.return_code, 1);
+        assert_eq!(seen, result.output);
+        assert!(seen.contains("--Break--") || seen.contains("--break--"));
+        assert!(!seen.contains(other));
+    }
+    println!("both streams interrupted after {:?}", start.elapsed());
+    display_two(&mut first);
+    display_two(&mut second);
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn large_output_survives_an_unread_or_dropped_consumer() {
+    let directory = Directory::new();
+    let mut session = StataSession::spawn(&native_worker(&directory.0), config()).unwrap();
+    successful(session.execute("set linesize 255").unwrap());
+    fs::write(
+        directory.0.join("large.do"),
+        r#"quietly {
+    forvalues i=1/30000 {
+        noisily display "量:" %05.0f `i' " abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let command = "do large.do";
+    let (task, mut output) = session.execute_streaming(command).unwrap();
+    let result = successful(task.wait_timeout(LIMIT).unwrap());
+    let actual = collect_live_output(&mut output);
+    assert!(result == actual, "stream and final output differ");
+    let expected: String = (1..=30000)
+        .map(|index| format!("量:{index:05} abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz\n"))
+        .collect();
+    let first_line = actual.find("\n量:").unwrap() + 1;
+    let end = first_line + expected.len();
+    assert!(
+        &actual[first_line..end] == expected,
+        "unexpected large output content"
+    );
+    assert_eq!(
+        actual
+            .lines()
+            .filter(|line| line.starts_with("量:"))
+            .count(),
+        30000
+    );
+    println!(
+        "validated {} bytes with no consumer reads before completion",
+        result.len()
+    );
+
+    let (task, output) = session.execute_streaming(command).unwrap();
+    drop(output);
+    assert!(
+        successful(task.wait().unwrap()) == result,
+        "dropped consumer changed result"
+    );
+    display_two(&mut session);
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn streaming_wakes_both_handles_when_the_worker_is_killed() {
+    let directory = Directory::new();
+    fs::write(
+        directory.0.join("kill.do"),
+        "display \"before-kill\"\nsleep 30000\n",
+    )
+    .unwrap();
+    let mut session = StataSession::spawn(&native_worker(&directory.0), config()).unwrap();
+    let pid = session.pid().unwrap();
+    let (task, mut output) = session.execute_streaming("do kill.do").unwrap();
+    assert!(
+        output
+            .next_chunk()
+            .unwrap()
+            .unwrap()
+            .output
+            .contains("before-kill")
+    );
+    assert_eq!(
+        unsafe { libc::kill(pid.try_into().unwrap(), libc::SIGKILL) },
+        0
+    );
+    assert!(matches!(task.wait(), Err(StataError::WorkerExited)));
+    loop {
+        match output.next_chunk() {
+            Ok(Some(_)) => continue,
+            Err(StataError::WorkerExited) => break,
+            other => panic!("unexpected streaming result: {other:?}"),
+        }
+    }
+    assert!(matches!(session.shutdown(), Err(StataError::WorkerExited)));
+    assert_reaped(pid);
+}
+
+#[test]
+fn older_worker_can_execute_after_streaming_is_rejected() {
+    let worker = fixture(
+        Some(PROTOCOL_VERSION),
+        r#"
+IFS= read -r request
+case "$request" in
+    *'"method":"execute"'*) ;;
+    *) exit 17 ;;
+esac
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":1,"return_code":0,"output":"legacy"}}}'
+IFS= read -r shutdown
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"shutdown_accepted"}}'
+"#,
+    );
+    let mut session = StataSession::with_config(worker, config()).unwrap();
+    assert!(!session.supports_streaming());
+    assert!(matches!(
+        session.execute_streaming("display 1"),
+        Err(StataError::WorkerRejected { code, .. }) if code == "streaming_not_supported"
+    ));
+    assert_eq!(successful(session.execute("display 1").unwrap()), "legacy");
+    session.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn stream_output_limit_reports_failure_and_preserves_session() {
+    let directory = Directory::new();
+    fs::write(
+        directory.0.join("too-large.do"),
+        r#"quietly {
+    forvalues i=1/100000 {
+        noisily display "abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut session = StataSession::spawn(&native_worker(&directory.0), config()).unwrap();
+    let (task, mut output) = session.execute_streaming("do too-large.do").unwrap();
+    assert!(matches!(
+        task.wait(),
+        Err(StataError::WorkerRejected { code, .. }) if code == "output_limit"
+    ));
+    let mut received = 0;
+    loop {
+        match output.next_chunk() {
+            Ok(Some(chunk)) => received += chunk.output.len(),
+            Err(StataError::WorkerRejected { code, .. }) if code == "output_limit" => break,
+            other => panic!("unexpected stream termination: {other:?}"),
+        }
+    }
+    assert!(received > 0 && received <= 8 * 1024 * 1024);
+    println!("explicit output limit after streaming {received} bytes");
+    display_two(&mut session);
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn stalled_ipc_reader_does_not_block_a_live_interrupt_or_leave_a_worker_running() {
+    use stata_bridge::protocol::{Event, EventKind, ResponseResult, WorkerMessage};
+
+    let directory = Directory::new();
+    fs::write(
+        directory.0.join("stall.do"),
+        r#"quietly {
+    forvalues i=1/9000 {
+        noisily display "abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz"
+    }
+    file open marker using "pipe-filled", write text
+    file write marker "ready"
+    file close marker
+    forvalues i=1/350 {
+        sleep 100
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut worker = StataWorker::spawn_with_config(&native_worker(&directory.0)).unwrap();
+    worker.wait_ready(LIMIT).unwrap();
+    assert!(worker.supports_streaming());
+
+    for task_id in [1, 2] {
+        if task_id == 2 {
+            fs::remove_file(directory.0.join("pipe-filled")).unwrap();
+        }
+        worker
+            .send_request(
+                &Request {
+                    version: PROTOCOL_VERSION,
+                    id: task_id,
+                    method: RequestMethod::ExecuteStreaming {
+                        task_id,
+                        command: "do stall.do".into(),
+                    },
+                },
+                LIMIT,
+            )
+            .unwrap();
+        assert!(matches!(
+            worker.receive_message(LIMIT).unwrap(),
+            Some(WorkerMessage::Event(Event {
+                event: EventKind::TaskStarted { .. },
+                ..
+            }))
+        ));
+        let start = Instant::now();
+        while !matches!(
+            fs::read_to_string(directory.0.join("pipe-filled")).as_deref(),
+            Ok("ready")
+        ) {
+            assert!(
+                start.elapsed() < LIMIT,
+                "Stata did not reach the sleep loop"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        if task_id == 1 {
+            // Both requests go through the control reader while the worker's
+            // output writer is backed up. Drain only after sending both.
+            for (id, method) in [
+                (3, RequestMethod::Ping),
+                (4, RequestMethod::Interrupt { task_id }),
+            ] {
+                worker
+                    .send_request(
+                        &Request {
+                            version: PROTOCOL_VERSION,
+                            id,
+                            method,
+                        },
+                        LIMIT,
+                    )
+                    .unwrap();
+            }
+            thread::sleep(Duration::from_millis(100));
+            assert!(matches!(
+                worker.receive_response(3, LIMIT).unwrap().result,
+                ResponseResult::Pong
+            ));
+            assert!(matches!(
+                worker.receive_response(4, LIMIT).unwrap().result,
+                ResponseResult::InterruptAccepted { task_id: 1 }
+            ));
+            assert!(matches!(
+                worker.receive_response(1, LIMIT).unwrap().result,
+                ResponseResult::Execution { return_code: 1, .. }
+            ));
+            // Read the queued output, leaving the connection ready for task 2.
+            while worker
+                .receive_message(SHORT)
+                .is_ok_and(|message| message.is_some())
+            {}
+        } else {
+            let status = worker.wait_timeout(Duration::from_secs(14)).unwrap();
+            assert!(!status.success(), "{status}");
+            println!(
+                "unread IPC pipe ended the worker after {:?}",
+                start.elapsed()
+            );
+        }
+    }
+}

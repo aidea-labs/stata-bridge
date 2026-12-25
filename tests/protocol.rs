@@ -126,3 +126,37 @@ fn reject_invalid_json() {
 
     assert!(result.is_err());
 }
+
+#[test]
+fn streams_output_without_changing_protocol_version() {
+    let request: Request = serde_json::from_value(json!({
+        "version": 1,
+        "id": 9,
+        "method": "execute_streaming",
+        "params": {"task_id": 7, "command": "do job.do"}
+    }))
+    .unwrap();
+    assert!(matches!(
+        request.method,
+        RequestMethod::ExecuteStreaming { task_id: 7, .. }
+    ));
+    let event = WorkerMessage::Event(Event {
+        version: PROTOCOL_VERSION,
+        event: EventKind::OutputChunk(OutputChunk {
+            task_id: 7,
+            sequence: 12,
+            output: "行\n".into(),
+        }),
+    });
+    assert_eq!(
+        serde_json::to_value(event).unwrap(),
+        json!({
+            "kind": "event",
+            "message": {
+                "version": 1,
+                "event": "output_chunk",
+                "data": {"task_id": 7, "sequence": 12, "output": "行\n"}
+            }
+        })
+    );
+}

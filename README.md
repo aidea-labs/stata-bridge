@@ -1,5 +1,69 @@
 # Stata Bridge
+
 A native Rust bridge for Stata.
 
+## Live command output
+
+Use `StataSession::execute_streaming` to display output from a running Stata
+command. The returned `StataTask` can be waited on or interrupted from a
+different thread. The `StataOutput` has one consumer.
+
+```rust
+use stata_bridge::{StataError, StataResult, StataSession};
+
+fn run(session: &mut StataSession) -> Result<StataResult, StataError> {
+    let (task, mut output) = session.execute_streaming("do analysis.do")?;
+    // A UI's Stop action can call interrupt() on a clone of task.
+    while let Some(chunk) = output.next_chunk()? {
+        print!("{}", chunk.output);
+    }
+    task.wait()
+}
+```
+
+`next_chunk_timeout` lets an application set its own read timeout and retry.
+A chunk can contain several lines or part of a line. The successful
+`StataResult.output` contains the entire transcript, including text already
+delivered as chunks. Use that result directly when saving the transcript.
+A nonzero Stata return code, including a soft break, is still an execution
+result. A transport or capture failure can follow already delivered chunks.
+Dropping the output consumer keeps the command running. For ordinary blocking
+execution, use `StataSession::execute`.
+
+### Worker protocol
+
+The version-1 Ready event has an optional `message.streaming` boolean. Missing
+or false means the host must continue using ordinary `execute` requests. Rust
+hosts can query `supports_streaming()` on the worker after Ready or on the
+session. A request with method `execute_streaming` has the same parameters as
+`execute`. It opts into `output_chunk` events with `task_id`, zero-based
+`sequence`, and `output`. The request still ends in a regular `execution` or
+`error` response. Hosts using raw pipes should read worker messages continuously.
+
+The streaming capture limit is 8 MiB of UTF-8 text and 65,536 fragments per task.
+A task exceeding the limit returns the `output_limit` worker error after native
+execution ends. Session background reading lets a caller wait or send a break
+without draining the chunks first. The worker also has a bounded outbound queue
+and closes the connection if it cannot write a frame within 10 seconds.
+
+### Native behavior
+
+Streaming is enabled for the tested macOS ARM64 StataNow MP 19.5.015 build.
+Stata runs on its existing main thread. One output thread drains
+`StataSO_GetOutputBuffer` about every 15 ms and once after execution returns.
+The installed PyStata uses an output thread with the same polling interval,
+and the installed library serializes reads and appends with its own semaphore.
+The Rust thread copies each returned string before its next call. Buffer
+clear, resize, initialization, and shutdown stay on the runtime thread.
+Other builds require independent validation. [PyStata streaming documentation](https://www.stata.com/python/pystata19/notebook/Magic%20Commands3.html)
+
+Stata's buffered output is distinct from process stdout. The native buffer
+can discard old lines when it fills, and the C interface has no overflow
+indicator. The worker gives the native buffer more room than the bridge's
+per-task limit, but an extreme burst that fills the native buffer between
+reads can still be truncated upstream. The C getter also uses NUL-terminated
+strings.
+
 ## License
+
 [AGPL-3.0 LICENSE](LICENSE)
