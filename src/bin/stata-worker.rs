@@ -5,7 +5,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery};
+use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery, StataEdition, StataInstallation};
 use stata_bridge::ipc::{read_message, write_message};
 use stata_bridge::protocol::*;
 use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
@@ -145,12 +145,38 @@ fn control(
     Ok(())
 }
 
+fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
+    use std::env::{var, var_os};
+
+    if let Some(install_dir) = var_os("STATA_BRIDGE_INSTALL_DIR") {
+        let edition = match var("STATA_BRIDGE_EDITION")?.as_str() {
+            "MP" => StataEdition::MP,
+            "SE" => StataEdition::SE,
+            "BE" => StataEdition::BE,
+            "IC" => StataEdition::IC,
+            _ => return Err("Invalid Stata edition in worker configuration".into()),
+        };
+        return Ok(StataInstallation {
+            install_dir: install_dir.into(),
+            executable: var_os("STATA_BRIDGE_EXECUTABLE")
+                .ok_or("Missing worker Stata executable")?
+                .into(),
+            version: var("STATA_BRIDGE_VERSION")?,
+            edition,
+            library: var_os("STATA_BRIDGE_LIBRARY").map(Into::into),
+            license: var_os("STATA_BRIDGE_LICENSE").map(Into::into),
+        });
+    }
+
+    dotenvy::dotenv().ok();
+    StataDiscovery
+        .load_from_env()
+        .ok_or_else(|| "Stata installation not found".into())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (input, output) = protocol_streams()?;
-    dotenvy::dotenv().ok();
-    let installation = StataDiscovery
-        .load_from_env()
-        .ok_or("Stata installation not found")?;
+    let installation = installation()?;
 
     // The main thread owns Stata from initialization through shutdown.
     // Configure its process environment before starting the control thread.

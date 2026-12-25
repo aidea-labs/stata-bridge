@@ -1,0 +1,501 @@
+#![cfg(target_os = "macos")]
+
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery};
+use stata_bridge::protocol::{PROTOCOL_VERSION, Request, RequestMethod};
+use stata_bridge::worker::StataWorker;
+use stata_bridge::{StataError, StataResult, StataSession, StataSessionConfig, StataWorkerConfig};
+
+const LIMIT: Duration = Duration::from_secs(8);
+const SHORT: Duration = Duration::from_millis(100);
+
+fn config() -> StataSessionConfig {
+    StataSessionConfig {
+        initialization_timeout: LIMIT,
+        request_timeout: LIMIT,
+        shutdown_timeout: LIMIT,
+    }
+}
+
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = env::temp_dir().join(format!(
+            "stata-bridge-session-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn native_worker(directory: &Path) -> StataWorkerConfig {
+    let app = env::var_os("STATA_APP_PATH")
+        .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into());
+    let installation = StataDiscovery
+        .discover_from_path(Path::new(&app))
+        .expect("discover a licensed Stata app");
+    println!("Stata {:?} {}", installation.edition, installation.version);
+    let mut worker = StataWorkerConfig::new(env!("CARGO_BIN_EXE_stata-worker"), installation);
+    worker.current_dir = Some(directory.into());
+    worker
+}
+
+fn successful(result: StataResult) -> String {
+    assert_eq!(result.return_code, 0, "{}", result.output);
+    result.output
+}
+
+fn display_two(session: &mut StataSession) {
+    let output = successful(session.execute("display 1+1").unwrap());
+    assert!(output.lines().any(|line| line.trim() == "2"), "{output}");
+}
+
+fn assert_reaped(pid: u32) {
+    let mut status = 0;
+    let result = unsafe { libc::waitpid(pid.try_into().unwrap(), &mut status, libc::WNOHANG) };
+    assert_eq!(result, -1, "worker {pid} was still running or unreaped");
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    println!("worker {pid} reaped; parent is still running");
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn adopts_ready_worker_and_keeps_data_after_stata_errors() {
+    let directory = Directory::new();
+    let host_install_dir = env::var_os("STATA_BRIDGE_INSTALL_DIR");
+    let host_app = env::var_os("STATA_APP_PATH");
+    let mut worker = StataWorker::spawn_with_config(&native_worker(&directory.0)).unwrap();
+    let pid = worker.pid();
+    assert_eq!(worker.wait_ready(LIMIT).unwrap().version, PROTOCOL_VERSION);
+    assert_eq!(worker.wait_ready(SHORT).unwrap().version, PROTOCOL_VERSION);
+    let mut session = StataSession::with_config(worker, config()).unwrap();
+    assert_eq!(session.pid(), Some(pid));
+    assert_eq!(env::var_os("STATA_BRIDGE_INSTALL_DIR"), host_install_dir);
+    assert_eq!(env::var_os("STATA_APP_PATH"), host_app);
+    display_two(&mut session);
+
+    successful(session.execute("sysuse auto, clear").unwrap());
+    let output = successful(session.execute("reg price mpg").unwrap());
+    assert!(output.contains("mpg") && output.contains("74"), "{output}");
+
+    let error = session.execute("stata_bridge_unknown_command").unwrap();
+    assert_eq!(error.return_code, 199, "{}", error.output);
+    assert!(error.output.contains("stata_bridge_unknown_command"));
+    let output = successful(session.execute("display _N").unwrap());
+    assert!(output.lines().any(|line| line.trim() == "74"), "{output}");
+    println!(
+        "regression retained 74 observations; Stata error code {}",
+        error.return_code
+    );
+    display_two(&mut session);
+    session.shutdown().unwrap();
+    assert_reaped(pid);
+    assert!(matches!(
+        session.execute("display 1"),
+        Err(StataError::Closed)
+    ));
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn async_timeout_busy_and_interrupt_preserve_the_session() {
+    let directory = Directory::new();
+    fs::write(
+        directory.0.join("long.do"),
+        r#"file open started using "started", write text
+file write started "ready"
+file close started
+forvalues i = 1/350 {
+    sleep 100
+}
+display "long task completed"
+"#,
+    )
+    .unwrap();
+
+    let mut session = StataSession::spawn(&native_worker(&directory.0), config()).unwrap();
+    let start = Instant::now();
+    let task = session.execute_async("do long.do").unwrap();
+    assert!(matches!(
+        task.wait_timeout(SHORT),
+        Err(StataError::Timeout("waiting for Stata execution"))
+    ));
+    assert!(matches!(
+        session.execute_async("display 3"),
+        Err(StataError::Busy)
+    ));
+    while !matches!(
+        fs::read_to_string(directory.0.join("started")).as_deref(),
+        Ok("ready")
+    ) {
+        assert!(start.elapsed() < LIMIT, "Stata task did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let task_id = task.id();
+    drop(task);
+    let task = session.last_task().unwrap();
+    assert_eq!(task.id(), task_id);
+    let result = thread::scope(|scope| {
+        let (waiting, ready) = mpsc::channel();
+        let waiting_task = task.clone();
+        let waiter = scope.spawn(move || {
+            waiting.send(()).unwrap();
+            waiting_task.wait_timeout(LIMIT)
+        });
+        ready.recv_timeout(LIMIT).unwrap();
+        task.interrupt().unwrap();
+        waiter.join().unwrap().unwrap()
+    });
+    println!(
+        "interrupted after {:?}, code {}\n{}",
+        start.elapsed(),
+        result.return_code,
+        result.output
+    );
+    assert!(start.elapsed() < Duration::from_secs(35));
+    assert_eq!(result.return_code, 1);
+    assert!(result.output.to_ascii_lowercase().contains("--break--"));
+    assert!(
+        !result
+            .output
+            .lines()
+            .any(|line| line.trim() == "long task completed")
+    );
+    let completed = session.last_task().unwrap();
+    assert_eq!(completed.wait().unwrap().return_code, 1);
+    assert!(matches!(
+        completed.interrupt(),
+        Err(StataError::TaskFinished)
+    ));
+    display_two(&mut session);
+    session.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn sessions_isolate_data_and_initial_directories() {
+    let first_dir = Directory::new();
+    let second_dir = Directory::new();
+    let mut first = StataSession::spawn(&native_worker(&first_dir.0), config()).unwrap();
+    let mut second = StataSession::spawn(&native_worker(&second_dir.0), config()).unwrap();
+    assert_ne!(first.pid(), second.pid());
+    for (session, directory, value) in [
+        (&mut first, &first_dir.0, 42),
+        (&mut second, &second_dir.0, 99),
+    ] {
+        successful(session.execute("set linesize 255").unwrap());
+        let output = successful(session.execute("pwd").unwrap());
+        assert!(
+            output
+                .lines()
+                .any(|line| line.trim() == directory.to_string_lossy()),
+            "{output}"
+        );
+        successful(session.execute("set obs 1").unwrap());
+        successful(session.execute(format!("generate x = {value}")).unwrap());
+    }
+    successful(
+        first
+            .execute(format!("cd \"{}\"", second_dir.0.display()))
+            .unwrap(),
+    );
+    for (session, value) in [(&mut first, "42"), (&mut second, "99")] {
+        let output = successful(session.execute("pwd").unwrap());
+        assert!(
+            output
+                .lines()
+                .any(|line| line.trim() == second_dir.0.to_string_lossy()),
+            "{output}"
+        );
+        let output = successful(session.execute("display x[1]").unwrap());
+        assert!(output.lines().any(|line| line.trim() == value), "{output}");
+        session.shutdown().unwrap();
+    }
+    println!("both sessions used the second directory after cd and kept distinct data");
+}
+
+fn fixture(ready_version: Option<u32>, body: &str) -> StataWorker {
+    let ready = ready_version.map_or_else(String::new, |version| format!(
+        r#"printf '{{"kind":"event","message":{{"version":{version},"event":"ready","data":{{"pid":%s}}}}}}\n' "$$""#
+    ));
+    StataWorker::spawn_command(Command::new("/bin/sh").args(["-c", &format!("{ready}\n{body}")]))
+        .unwrap()
+}
+
+fn with_cleanup_deadline(test: impl FnOnce() + Send + 'static) {
+    let (done, completion) = mpsc::channel();
+    thread::spawn(move || {
+        done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(test)))
+            .unwrap();
+    });
+    if let Err(panic) = completion
+        .recv_timeout(LIMIT)
+        .expect("process cleanup timed out")
+    {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn startup_failures_reap_the_worker_and_reject_used_connections() {
+    with_cleanup_deadline(|| {
+        let worker = fixture(None, "exit 17");
+        let pid = worker.pid();
+        assert!(matches!(
+            StataSession::with_config(worker, config()),
+            Err(StataError::Initialization(_))
+        ));
+        assert_reaped(pid);
+
+        let worker = fixture(None, "exec /bin/sleep 15");
+        let pid = worker.pid();
+        let short = StataSessionConfig {
+            initialization_timeout: SHORT,
+            ..config()
+        };
+        assert!(matches!(
+            StataSession::with_config(worker, short),
+            Err(StataError::Timeout("waiting for Stata initialization"))
+        ));
+        assert_reaped(pid);
+
+        let worker = fixture(Some(PROTOCOL_VERSION + 1), "exec /bin/sleep 15");
+        let pid = worker.pid();
+        assert!(matches!(
+            StataSession::with_config(worker, config()),
+            Err(StataError::Protocol(_))
+        ));
+        assert_reaped(pid);
+
+        let mut worker = fixture(
+            Some(PROTOCOL_VERSION),
+            "IFS= read -r request; exec /bin/sleep 15",
+        );
+        let pid = worker.pid();
+        worker.wait_ready(LIMIT).unwrap();
+        worker
+            .send_request(
+                &Request {
+                    version: PROTOCOL_VERSION,
+                    id: 1,
+                    method: RequestMethod::Ping,
+                },
+                LIMIT,
+            )
+            .unwrap();
+        assert!(matches!(
+            StataSession::with_config(worker, config()),
+            Err(StataError::Initialization(_))
+        ));
+        assert_reaped(pid);
+    });
+}
+
+#[test]
+fn reports_spawn_failure() {
+    use stata_bridge::discovery::{StataEdition, StataInstallation};
+
+    let directory = Directory::new();
+    let installation = StataInstallation {
+        version: "19".into(),
+        edition: StataEdition::MP,
+        install_dir: directory.0.clone(),
+        executable: directory.0.join("stata-mp"),
+        library: None,
+        license: None,
+    };
+    let worker = StataWorkerConfig::new(directory.0.join("missing-worker"), installation);
+    assert!(matches!(
+        StataSession::spawn(&worker, config()),
+        Err(StataError::WorkerStart(_))
+    ));
+}
+
+#[test]
+fn reports_unexpected_exit_to_outstanding_task() {
+    with_cleanup_deadline(|| {
+        let worker = fixture(Some(PROTOCOL_VERSION), "IFS= read -r request; exit 17");
+        let pid = worker.pid();
+        let mut session = StataSession::with_config(worker, config()).unwrap();
+        let task = session.execute_async("display 1").unwrap();
+        assert!(matches!(task.wait(), Err(StataError::WorkerExited)));
+        assert!(matches!(
+            session.execute("display 2"),
+            Err(StataError::WorkerExited)
+        ));
+        assert!(matches!(session.shutdown(), Err(StataError::WorkerExited)));
+        assert_reaped(pid);
+    });
+}
+
+#[test]
+fn terminate_drop_and_shutdown_timeout_reap_workers() {
+    with_cleanup_deadline(|| {
+        let worker = fixture(Some(PROTOCOL_VERSION), "exec /bin/sleep 15");
+        let pid = worker.pid();
+        let mut session = StataSession::with_config(worker, config()).unwrap();
+        let task = session.execute_async("display 1").unwrap();
+        session.terminate().unwrap();
+        assert!(matches!(task.wait(), Err(StataError::Closed)));
+        assert_reaped(pid);
+
+        let worker = fixture(Some(PROTOCOL_VERSION), "exec /bin/sleep 15");
+        let pid = worker.pid();
+        let session = StataSession::with_config(worker, config()).unwrap();
+        drop(session);
+        assert_reaped(pid);
+
+        let worker = fixture(Some(PROTOCOL_VERSION), "exec /bin/sleep 15");
+        let pid = worker.pid();
+        let short = StataSessionConfig {
+            shutdown_timeout: SHORT,
+            ..config()
+        };
+        let mut session = StataSession::with_config(worker, short).unwrap();
+        assert!(matches!(session.shutdown(), Err(StataError::Timeout(_))));
+        assert_reaped(pid);
+    });
+}
+
+#[test]
+fn graceful_shutdown_drains_an_admitted_command() {
+    with_cleanup_deadline(|| {
+        let worker = fixture(
+            Some(PROTOCOL_VERSION),
+            r#"
+IFS= read -r execute
+IFS= read -r shutdown
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"shutdown_accepted"}}'
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":1,"return_code":0,"output":"done"}}}'
+IFS= read -r unexpected && exit 18
+exit 0
+"#,
+        );
+        let pid = worker.pid();
+        let mut session = StataSession::with_config(worker, config()).unwrap();
+        let task = session.execute_async("display 1").unwrap();
+        session.shutdown().unwrap();
+        assert_eq!(task.wait().unwrap().output, "done");
+        assert_reaped(pid);
+    });
+}
+
+#[test]
+fn sync_wait_timeout_preserves_request_and_final_result() {
+    with_cleanup_deadline(|| {
+        let worker = fixture(
+            Some(PROTOCOL_VERSION),
+            r#"
+IFS= read -r execute
+/bin/sleep 0.3
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":1,"return_code":0,"output":"done"}}}'
+IFS= read -r shutdown
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"shutdown_accepted"}}'
+"#,
+        );
+        let short = StataSessionConfig {
+            request_timeout: SHORT,
+            ..config()
+        };
+        let mut session = StataSession::with_config(worker, short).unwrap();
+        assert!(matches!(
+            session.execute("display 1"),
+            Err(StataError::Timeout("waiting for Stata execution"))
+        ));
+        let task = session.last_task().unwrap();
+        assert_eq!(task.wait_timeout(LIMIT).unwrap().output, "done");
+        session.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn rejects_a_response_for_the_wrong_task() {
+    with_cleanup_deadline(|| {
+        let worker = fixture(
+            Some(PROTOCOL_VERSION),
+            r#"
+IFS= read -r execute
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":9,"return_code":0,"output":"wrong task"}}}'
+"#,
+        );
+        let mut session = StataSession::with_config(worker, config()).unwrap();
+        assert!(matches!(
+            session.execute("display 1"),
+            Err(StataError::Protocol(_))
+        ));
+    });
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn configured_missing_library_fails_without_legacy_discovery() {
+    with_cleanup_deadline(|| {
+        let directory = Directory::new();
+        let mut launch = native_worker(&directory.0);
+        launch.installation.library = None;
+        let worker = StataWorker::spawn_with_config(&launch).unwrap();
+        let pid = worker.pid();
+        assert!(matches!(
+            StataSession::with_config(worker, config()),
+            Err(StataError::Initialization(_))
+        ));
+        assert_reaped(pid);
+    });
+}
+
+#[test]
+fn late_interrupt_acknowledgement_cannot_complete_the_next_task() {
+    with_cleanup_deadline(|| {
+        let worker = fixture(
+            Some(PROTOCOL_VERSION),
+            r#"
+IFS= read -r execute
+printf '%s\n' '{"kind":"event","message":{"version":1,"event":"task_started","data":{"task_id":1}}}'
+IFS= read -r interrupt
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":1,"return_code":1,"output":"first"}}}'
+IFS= read -r execute
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"interrupt_accepted","data":{"task_id":1}}}'
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":3,"type":"execution","data":{"task_id":3,"return_code":0,"output":"second"}}}'
+IFS= read -r shutdown
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":4,"type":"shutdown_accepted"}}'
+"#,
+        );
+        let short = StataSessionConfig {
+            request_timeout: SHORT,
+            ..config()
+        };
+        let mut session = StataSession::with_config(worker, short).unwrap();
+        let first = session.execute_async("display 1").unwrap();
+        assert!(matches!(
+            first.interrupt(),
+            Err(StataError::Timeout("waiting for Stata interrupt reply"))
+        ));
+        assert_eq!(first.wait_timeout(LIMIT).unwrap().output, "first");
+        let second = session.execute_async("display 2").unwrap();
+        assert_eq!(second.wait_timeout(LIMIT).unwrap().output, "second");
+        session.shutdown().unwrap();
+    });
+}
