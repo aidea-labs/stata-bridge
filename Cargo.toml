@@ -7,4 +7,5 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 dotenvy = "0.15.7"
+libloading = "0.9.1"
 plist = "1.11.0"
