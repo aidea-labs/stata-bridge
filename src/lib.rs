@@ -13,3 +13,5 @@ pub mod session;
 pub mod ffi;
 
 pub mod runtime;
+
+pub mod worker;
