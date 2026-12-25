@@ -1,105 +1,207 @@
+use std::collections::HashSet;
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
+use std::os::fd::{AsFd, AsRawFd};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery};
 use stata_bridge::ipc::{read_message, write_message};
 use stata_bridge::protocol::*;
-use stata_bridge::runtime::StataRuntime;
+use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
+
+struct Task {
+    request_id: RequestId,
+    id: TaskId,
+    command: String,
+}
+
+#[derive(Default)]
+struct Tasks {
+    active: Option<TaskId>,
+    used: HashSet<TaskId>,
+}
+
+struct Connection {
+    tasks: Mutex<Tasks>,
+    writer: Mutex<BufWriter<File>>,
+}
+
+impl Connection {
+    fn send(&self, message: WorkerMessage) -> io::Result<()> {
+        write_message(&mut *self.writer.lock().unwrap(), &message)
+    }
+
+    fn event(&self, event: EventKind) -> io::Result<()> {
+        self.send(WorkerMessage::Event(Event {
+            version: PROTOCOL_VERSION,
+            event,
+        }))
+    }
+
+    fn respond(&self, id: RequestId, result: ResponseResult) -> io::Result<()> {
+        self.send(WorkerMessage::Response(Response {
+            version: PROTOCOL_VERSION,
+            id,
+            result,
+        }))
+    }
+}
+
+fn protocol_streams() -> io::Result<(File, File)> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let input = stdin.as_fd().try_clone_to_owned()?;
+    let output = stdout.as_fd().try_clone_to_owned()?;
+    let null = File::options().read(true).write(true).open("/dev/null")?;
+
+    // Reserve the close-on-exec copies for IPC before loading Stata.
+    // Native code cannot consume requests or print into the protocol pipe
+    // through stdin or stdout. Command output comes from Stata's buffer.
+    for fd in [stdin.as_raw_fd(), stdout.as_raw_fd()] {
+        if unsafe { libc::dup2(null.as_raw_fd(), fd) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((File::from(input), File::from(output)))
+}
+
+fn error(code: &str, message: impl Into<String>) -> ResponseResult {
+    ResponseResult::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn control(
+    connection: &Connection,
+    input: File,
+    execute: mpsc::SyncSender<Task>,
+    interrupt: Result<StataInterruptHandle, String>,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(input);
+    while let Some(request) = read_message::<_, Request>(&mut reader)? {
+        let id = request.id;
+        if request.version != PROTOCOL_VERSION {
+            connection.respond(
+                id,
+                error("unsupported_version", "Unsupported protocol version"),
+            )?;
+            continue;
+        }
+
+        // Keep task validation, the break request, and its response ordered
+        // with respect to completion and admission of the next task.
+        // Do not hold the writer lock while calling request_break: the
+        // runtime's start callback writes while holding the break gate.
+        let mut tasks = connection.tasks.lock().unwrap();
+        let result = match request.method {
+            RequestMethod::Execute { task_id, command } => {
+                if tasks.active.is_some() {
+                    error("worker_busy", "A task is already running")
+                } else if !tasks.used.insert(task_id) {
+                    error("duplicate_task_id", "Task IDs cannot be reused")
+                } else {
+                    tasks.active = Some(task_id);
+                    // There can only be one admitted task, including the
+                    // handoff to the runtime thread.
+                    execute
+                        .try_send(Task {
+                            request_id: id,
+                            id: task_id,
+                            command,
+                        })
+                        .map_err(io::Error::other)?;
+                    continue;
+                }
+            }
+            RequestMethod::Interrupt { task_id } => {
+                if tasks.active != Some(task_id) {
+                    error("task_not_active", "No active task matches this Task ID")
+                } else {
+                    match &interrupt {
+                        // Cross-thread break is supported here based on the
+                        // isolated macOS StataNow MP 19.5 tests. This is not
+                        // a vendor guarantee for other builds or call races.
+                        Ok(handle) if unsafe { handle.request_break() } => {
+                            ResponseResult::InterruptAccepted { task_id }
+                        }
+                        Ok(_) => error(
+                            "interrupt_unavailable",
+                            "The task is outside native execution or already has a break request",
+                        ),
+                        Err(message) => error("not_supported", message.as_str()),
+                    }
+                }
+            }
+            RequestMethod::Ping => ResponseResult::Pong,
+            RequestMethod::Shutdown => {
+                connection.respond(id, ResponseResult::ShutdownAccepted)?;
+                break;
+            }
+        };
+        connection.respond(id, result)?;
+    }
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Load environment variables.
+    let (input, output) = protocol_streams()?;
     dotenvy::dotenv().ok();
-
-    // Discover the Stata installation.
     let installation = StataDiscovery
         .load_from_env()
         .ok_or("Stata installation not found")?;
 
-    // Create and initialize the runtime.
+    // The main thread owns Stata from initialization through shutdown.
+    // Configure its process environment before starting the control thread.
     let mut runtime = unsafe { StataRuntime::new(installation)? };
+    unsafe { runtime.initialize()? };
+    let interrupt = runtime
+        .interrupt_handle()
+        .map_err(|error| error.to_string());
 
-    unsafe {
-        runtime.initialize()?;
-    }
+    let connection = Arc::new(Connection {
+        tasks: Mutex::default(),
+        writer: Mutex::new(BufWriter::new(output)),
+    });
+    connection.event(EventKind::Ready {
+        pid: std::process::id(),
+    })?;
 
-    // Create IPC reader and writer.
-    let mut reader = BufReader::new(io::stdin().lock());
-    let mut writer = BufWriter::new(io::stdout().lock());
+    let (execute, commands) = mpsc::sync_channel(1);
+    let control_thread = thread::Builder::new().name("stata-control".into()).spawn({
+        let connection = Arc::clone(&connection);
+        move || control(&connection, input, execute, interrupt)
+    })?;
 
-    // Notify the host that the worker is ready.
-    write_message(
-        &mut writer,
-        &WorkerMessage::Event(Event {
-            version: PROTOCOL_VERSION,
-            event: EventKind::Ready {
-                pid: std::process::id(),
+    for task in commands {
+        let result = unsafe {
+            runtime.execute_with_start(&task.command, || {
+                connection.event(EventKind::TaskStarted { task_id: task.id })
+            })
+        };
+        let response = match result {
+            Ok(result) => ResponseResult::Execution {
+                task_id: task.id,
+                return_code: result.return_code,
+                output: result.output,
             },
-        }),
-    )?;
-
-    // Process incoming requests.
-    while let Some(request) = read_message::<_, Request>(&mut reader)? {
-        let id = request.id;
-
-        // Validate the protocol version.
-        let result = if request.version != PROTOCOL_VERSION {
-            ResponseResult::Error {
-                code: "unsupported_version".into(),
-                message: "Unsupported protocol version".into(),
-            }
-        } else {
-            match request.method {
-                RequestMethod::Execute { task_id, command } => {
-                    match unsafe { runtime.execute(&command) } {
-                        Ok(result) => ResponseResult::Execution {
-                            task_id,
-                            return_code: result.return_code,
-                            output: result.output,
-                        },
-                        Err(error) => ResponseResult::Error {
-                            code: "execution_error".into(),
-                            message: error.to_string(),
-                        },
-                    }
-                }
-
-                RequestMethod::Ping => ResponseResult::Pong,
-
-                RequestMethod::Interrupt { .. } => ResponseResult::Error {
-                    code: "not_supported".into(),
-                    message: "Interrupt IPC is not implemented yet".into(),
-                },
-
-                RequestMethod::Shutdown => {
-                    // Acknowledge before Stata terminates the process.
-                    write_message(
-                        &mut writer,
-                        &WorkerMessage::Response(Response {
-                            version: PROTOCOL_VERSION,
-                            id,
-                            result: ResponseResult::ShutdownAccepted,
-                        }),
-                    )?;
-
-                    break;
-                }
-            }
+            Err(error_message) => error("execution_error", error_message.to_string()),
         };
 
-        // Send the response to the host.
-        write_message(
-            &mut writer,
-            &WorkerMessage::Response(Response {
-                version: PROTOCOL_VERSION,
-                id,
-                result,
-            }),
-        )?;
+        // Publish completion before the control thread can admit another task.
+        let mut tasks = connection.tasks.lock().unwrap();
+        tasks.active = None;
+        connection.respond(task.request_id, response)?;
     }
 
-    // Shut down when requested or when stdin is closed.
-    unsafe {
-        runtime.shutdown()?;
-    }
-
+    // Shutdown and EOF stop admission and drain the one admitted task.
+    // Join the control thread to drop its handle before native shutdown,
+    // which may exit the process without returning.
+    control_thread
+        .join()
+        .map_err(|_| io::Error::other("Stata control thread panicked"))??;
+    drop(connection);
+    unsafe { runtime.shutdown()? };
     Ok(())
 }

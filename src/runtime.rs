@@ -204,6 +204,22 @@ impl StataRuntime {
         &mut self,
         command: &str,
     ) -> Result<StataResult, Box<dyn std::error::Error>> {
+        unsafe { self.execute_with_start(command, || Ok(())) }
+    }
+
+    /// Execute a command with a notification at the native call boundary.
+    ///
+    /// The callback runs after command preparation and before native execution.
+    /// If it fails, the command is skipped. The callback must not use an
+    /// interrupt handle for this runtime because the break gate is locked.
+    ///
+    /// # Safety
+    /// The same requirements as [Self::execute] apply.
+    pub unsafe fn execute_with_start(
+        &mut self,
+        command: &str,
+        on_start: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<StataResult, Box<dyn std::error::Error>> {
         // Ensure that Stata has been initialized.
         if !self.initialized {
             return Err("Stata runtime is not initialized".into());
@@ -235,7 +251,11 @@ impl StataRuntime {
 
         // Execute the command.
         if let Some(interrupt) = &self.interrupt {
-            *interrupt.phase.lock().unwrap() = InterruptPhase::Executing;
+            let mut phase = interrupt.phase.lock().unwrap();
+            on_start()?;
+            *phase = InterruptPhase::Executing;
+        } else {
+            on_start()?;
         }
         let return_code = unsafe { execute(command.as_ptr(), 0) };
         if let Some(interrupt) = &self.interrupt {
