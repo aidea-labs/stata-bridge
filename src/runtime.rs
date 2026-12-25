@@ -5,6 +5,7 @@ use crate::ffi::{
     StataExecute,
     StataGetOutputBuffer,
     StataClearOutputBuffer,
+    StataShutdown,
 };
 use crate::discovery::StataInstallation;
 use crate::loader::StataLoader;
@@ -201,5 +202,36 @@ impl StataRuntime {
             return_code,
             output,
         })
+    }
+
+    /// Shut down the native Stata runtime.
+    ///
+    /// # Safety
+    /// This function may terminate the entire process.
+    /// It must only be called inside a dedicated worker
+    /// process, on the runtime's owning thread.
+    pub unsafe fn shutdown(
+        &mut self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.initialized {
+            return Ok(());
+        }
+
+        // Resolve the native shutdown function.
+        let shutdown = unsafe {
+            self.loader.get_symbol::<StataShutdown>(
+                b"StataSO_Shutdown\0",
+            )?
+        };
+
+        // Shut down the native runtime.
+        unsafe {
+            shutdown();
+        }
+
+        // Update the state if shutdown returns.
+        self.initialized = false;
+
+        Ok(())
     }
 }
