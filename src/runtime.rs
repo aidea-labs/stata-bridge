@@ -1,6 +1,11 @@
-use std::ffi::c_char;
+use std::ffi::{c_char, CStr, CString};
 
-use crate::ffi::StataMain;
+use crate::ffi::{
+    StataMain,
+    StataExecute,
+    StataGetOutputBuffer,
+    StataClearOutputBuffer,
+};
 use crate::discovery::StataInstallation;
 use crate::loader::StataLoader;
 
@@ -122,5 +127,79 @@ impl StataRuntime {
         self.initialized = true;
 
         Ok(rc)
+    }
+
+    /// Execute a Stata command and capture its output.
+    ///
+    /// # Safety
+    /// The caller must ensure that execution occurs on
+    /// the runtime's owning thread without concurrent calls.
+    pub unsafe fn execute(
+        &mut self,
+        command: &str,
+    ) -> Result<StataResult, Box<dyn std::error::Error>> {
+        // Ensure that Stata has been initialized.
+        if !self.initialized {
+            return Err("Stata runtime is not initialized".into());
+        }
+
+        // Resolve native functions.
+        let execute = unsafe {
+            self.loader.get_symbol::<StataExecute>(
+                b"StataSO_Execute\0",
+            )?
+        };
+
+        let get_output = unsafe {
+            self.loader.get_symbol::<StataGetOutputBuffer>(
+                b"StataSO_GetOutputBuffer\0",
+            )?
+        };
+
+        let clear_output = unsafe {
+            self.loader.get_symbol::<StataClearOutputBuffer>(
+                b"StataSO_ClearOutputBuffer\0",
+            )?
+        };
+
+        // Convert the command to a C-compatible string.
+        let command = CString::new(command)?;
+
+        // Clear previous output.
+        unsafe {
+            clear_output();
+        }
+
+        // Execute the command.
+        let return_code = unsafe {
+            execute(command.as_ptr(), 0)
+        };
+
+        // Collect output from the native buffer.
+        let mut output = String::new();
+
+        loop {
+            let ptr = unsafe { get_output() };
+
+            if ptr.is_null() {
+                break;
+            }
+
+            let message = unsafe {
+                CStr::from_ptr(ptr)
+            }.to_string_lossy().into_owned();
+
+            if message.is_empty() {
+                break;
+            }
+
+            output.push_str(&message);
+        }
+
+        // Return the execution result.
+        Ok(StataResult {
+            return_code,
+            output,
+        })
     }
 }
