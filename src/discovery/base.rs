@@ -49,4 +49,14 @@ pub trait StataDiscovery {
     ) -> Option<StataInstallation> {
         todo!("Implement installation selection strategy")
     }
+
+    /// Discover a Stata installation from the environment variable.
+    fn load_from_env(&self) -> Option<StataInstallation> {
+        // Read the Stata application path from the environment.
+        let path = std::env::var_os("STATA_APP_PATH")?;
+
+        // Discover the installation from the specified path.
+        self.discover_from_path(Path::new(&path))
+    }
+
 }
