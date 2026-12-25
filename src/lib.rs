@@ -15,3 +15,5 @@ pub mod ffi;
 pub mod runtime;
 
 pub mod worker;
+
+pub mod protocol;
