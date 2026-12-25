@@ -19,3 +19,10 @@ pub mod worker;
 pub mod protocol;
 
 pub mod ipc;
+
+pub mod error;
+
+pub use error::StataError;
+pub use runtime::StataResult;
+pub use session::{StataSession, StataSessionConfig, StataTask};
+pub use worker::StataWorkerConfig;

@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::Path;
+use std::path::{self, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::discovery::StataInstallation;
 use crate::ipc::write_message;
 use crate::protocol::{
     Event, EventKind, PROTOCOL_VERSION, Request, RequestId, Response, WorkerMessage,
@@ -15,12 +16,14 @@ use crate::protocol::{
 pub struct StataWorker {
     child: Child,
     sender: StataWorkerSender,
-    receiver: StataWorkerReceiver,
+    receiver: Option<StataWorkerReceiver>,
+    ready: Option<Event>,
 }
 
 /// The sending half of a worker connection, borrowed through [StataWorker::split_io].
 pub struct StataWorkerSender {
     input: Option<ChildStdin>,
+    used: bool,
 }
 
 /// The receiving half of a worker connection, borrowed through [StataWorker::split_io].
@@ -30,10 +33,71 @@ pub struct StataWorkerReceiver {
     pending: VecDeque<WorkerMessage>,
 }
 
+/// Launch settings for a dedicated Stata worker.
+#[derive(Debug, Clone)]
+pub struct StataWorkerConfig {
+    /// Path to the compiled `stata-worker` executable.
+    pub executable: PathBuf,
+    /// Installation to load. Its native library must be trusted.
+    pub installation: StataInstallation,
+    /// Initial working directory, inherited from the host when absent.
+    ///
+    /// Stata commands can change this directory and access other paths.
+    pub current_dir: Option<PathBuf>,
+}
+
+impl StataWorkerConfig {
+    /// Create launch settings with the host's working directory.
+    pub fn new(executable: impl Into<PathBuf>, installation: StataInstallation) -> Self {
+        Self {
+            executable: executable.into(),
+            installation,
+            current_dir: None,
+        }
+    }
+}
+
 impl StataWorker {
     /// Spawn a new Stata worker with piped stdin and stdout and inherited stderr.
     pub fn spawn(worker_path: &Path) -> io::Result<Self> {
         Self::spawn_command(&mut Command::new(worker_path))
+    }
+
+    /// Spawn a worker for a specific installation without changing the host environment.
+    ///
+    /// Paths are resolved relative to the host before setting the child's directory.
+    /// The returned worker may still be initializing.
+    pub fn spawn_with_config(config: &StataWorkerConfig) -> io::Result<Self> {
+        let installation = &config.installation;
+        let mut command = Command::new(path::absolute(&config.executable)?);
+        command
+            .env(
+                "STATA_BRIDGE_INSTALL_DIR",
+                path::absolute(&installation.install_dir)?,
+            )
+            .env(
+                "STATA_BRIDGE_EXECUTABLE",
+                path::absolute(&installation.executable)?,
+            )
+            .env("STATA_BRIDGE_VERSION", &installation.version)
+            .env(
+                "STATA_BRIDGE_EDITION",
+                format!("{:?}", installation.edition),
+            );
+        for (key, value) in [
+            ("STATA_BRIDGE_LIBRARY", &installation.library),
+            ("STATA_BRIDGE_LICENSE", &installation.license),
+        ] {
+            if let Some(value) = value {
+                command.env(key, path::absolute(value)?);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        if let Some(directory) = &config.current_dir {
+            command.current_dir(directory);
+        }
+        Self::spawn_command(&mut command)
     }
 
     /// Spawn a configured command as a worker, replacing its stdio settings.
@@ -48,18 +112,27 @@ impl StataWorker {
         let worker = Self {
             sender: StataWorkerSender {
                 input: child.stdin.take(),
+                used: false,
             },
-            receiver: StataWorkerReceiver {
+            receiver: Some(StataWorkerReceiver {
                 output: BufReader::new(child.stdout.take().expect("piped worker stdout")),
                 partial: Vec::new(),
                 pending: VecDeque::new(),
-            },
+            }),
+            ready: None,
             child,
         };
         // The worker owns the process before pipe setup, so Drop reaps it
         // if either setup step fails.
         set_nonblocking(worker.sender.input.as_ref().expect("piped worker stdin"))?;
-        set_nonblocking(worker.receiver.output.get_ref())?;
+        set_nonblocking(
+            worker
+                .receiver
+                .as_ref()
+                .expect("piped worker stdout")
+                .output
+                .get_ref(),
+        )?;
         Ok(worker)
     }
 
@@ -73,7 +146,10 @@ impl StataWorker {
     /// Keep one receiver per connection. Match responses by request ID, and
     /// use a unique request ID within the connection for each new request.
     pub fn split_io(&mut self) -> (&mut StataWorkerSender, &mut StataWorkerReceiver) {
-        (&mut self.sender, &mut self.receiver)
+        (
+            &mut self.sender,
+            self.receiver.as_mut().expect("attached worker receiver"),
+        )
     }
 
     /// Send a request with a write timeout.
@@ -83,17 +159,32 @@ impl StataWorker {
 
     /// Receive the next event or response, or return None on clean EOF.
     pub fn receive_message(&mut self, timeout: Duration) -> io::Result<Option<WorkerMessage>> {
-        self.receiver.receive_message(timeout)
+        let message = self.split_io().1.receive_message(timeout)?;
+        if let Some(WorkerMessage::Event(
+            event @ Event {
+                event: EventKind::Ready { .. },
+                ..
+            },
+        )) = &message
+        {
+            self.record_ready(event)?;
+        }
+        Ok(message)
     }
 
     /// Wait for the response to a particular request, preserving other messages.
     pub fn receive_response(&mut self, id: RequestId, timeout: Duration) -> io::Result<Response> {
-        self.receiver.receive_response(id, timeout)
+        self.split_io().1.receive_response(id, timeout)
     }
 
     /// Wait for a Ready event and verify that it identifies this worker.
+    ///
+    /// Subsequent calls return the validated event already observed.
     pub fn wait_ready(&mut self, timeout: Duration) -> io::Result<Event> {
-        let message = self.receiver.receive_matching(timeout, |message| {
+        if let Some(event) = &self.ready {
+            return Ok(event.clone());
+        }
+        let message = self.split_io().1.receive_matching(timeout, |message| {
             matches!(
                 message,
                 WorkerMessage::Event(Event {
@@ -105,13 +196,35 @@ impl StataWorker {
         let WorkerMessage::Event(event) = message else {
             unreachable!("matched a Ready event");
         };
+        self.record_ready(&event)?;
+        Ok(event)
+    }
+
+    fn record_ready(&mut self, event: &Event) -> io::Result<()> {
         if !matches!(event.event, EventKind::Ready { pid } if pid == self.pid()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Ready event does not identify the spawned worker",
             ));
         }
-        Ok(event)
+        self.ready = Some(event.clone());
+        Ok(())
+    }
+
+    pub(crate) fn can_attach_session(&self) -> bool {
+        !self.sender.used && self.sender.input.is_some()
+    }
+
+    pub(crate) fn take_io(&mut self) -> io::Result<(StataWorkerSender, StataWorkerReceiver)> {
+        let receiver = self
+            .receiver
+            .take()
+            .ok_or_else(|| io::Error::other("worker receiver already detached"))?;
+        let sender = StataWorkerSender {
+            input: self.sender.input.take(),
+            used: self.sender.used,
+        };
+        Ok((sender, receiver))
     }
 
     /// Close the request pipe, signaling EOF to the worker.
@@ -168,6 +281,10 @@ impl Drop for StataWorker {
 }
 
 impl StataWorkerSender {
+    pub(crate) fn close(&mut self) {
+        self.input.take();
+    }
+
     /// Send a JSON Lines request, returning TimedOut if the pipe stalls.
     ///
     /// A failed partial write closes stdin to avoid sending another request
@@ -184,6 +301,7 @@ impl StataWorkerSender {
             .input
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "worker stdin is closed"))?;
+        self.used = true;
         let mut writer = TimedWriter {
             pipe,
             deadline: Deadline::new(timeout),
