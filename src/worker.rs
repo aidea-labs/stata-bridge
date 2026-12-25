@@ -41,3 +41,10 @@ impl StataWorker {
         self.child.wait()
     }
 }
+
+impl Drop for StataWorker {
+    fn drop(&mut self) {
+        // Terminate and reap the worker process.
+        let _ = self.terminate();
+    }
+}
