@@ -1,6 +1,6 @@
+use std::io;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
-use std::io;
 
 /// Manages an independent Stata worker process.
 pub struct StataWorker {
@@ -11,8 +11,7 @@ pub struct StataWorker {
 impl StataWorker {
     /// Spawn a new Stata worker process.
     pub fn spawn(worker_path: &Path) -> io::Result<Self> {
-        let child = Command::new(worker_path)
-            .spawn()?;
+        let child = Command::new(worker_path).spawn()?;
 
         Ok(Self { child })
     }
@@ -24,6 +23,21 @@ impl StataWorker {
 
     /// Wait for the worker process to exit.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    /// Force the worker to exit and reap the child process.
+    ///
+    /// Returns the existing exit status if the worker has already exited.
+    /// Forced termination discards the worker's in-memory Stata state.
+    pub fn terminate(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.child.try_wait()? {
+            return Ok(status);
+        }
+        if let Err(error) = self.child.kill() {
+            // The worker may have exited between try_wait and kill.
+            return self.child.try_wait()?.ok_or(error);
+        }
         self.child.wait()
     }
 }
