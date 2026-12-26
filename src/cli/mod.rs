@@ -1,10 +1,15 @@
 use clap::{Parser, Subcommand};
+use std::process::ExitCode;
 
 mod config;
 mod discovery;
 
+const EXIT_NOT_FOUND: u8 = 3;
+const EXIT_INVALID_PATH: u8 = 4;
+const EXIT_CONFIG_ERROR: u8 = 5;
+
 #[derive(Parser)]
-#[command(name = "stata", version, about)]
+#[command(name = "stata-cli", version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -16,7 +21,7 @@ enum Commands {
     Discovery(discovery::DiscoveryArgs),
 }
 
-pub fn run() {
+pub fn run() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {

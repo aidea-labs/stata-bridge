@@ -1,6 +1,8 @@
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
+use super::{EXIT_CONFIG_ERROR, EXIT_INVALID_PATH, EXIT_NOT_FOUND};
 use stata_bridge::config::StataBridgeConfig;
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery, StataInstallation};
 
@@ -33,12 +35,13 @@ fn select_installation() -> Option<StataInstallation> {
 }
 
 /// List all discovered Stata installations.
-fn discover_all() {
+fn discover_all() -> ExitCode {
     match StataBridgeConfig::get_stata_path() {
         Ok(Some(path)) => println!("Used: {}", path.display()),
         Ok(None) => {}
         Err(err) => {
             eprintln!("Failed to read configuration: {}", err);
+            return EXIT_CONFIG_ERROR.into();
         }
     }
 
@@ -46,19 +49,21 @@ fn discover_all() {
 
     if installations.is_empty() {
         eprintln!("No Stata installations found.");
-        return;
+        return EXIT_NOT_FOUND.into();
     }
 
     for installation in &installations {
         println!("{}", installation.entry_path.display());
     }
+
+    ExitCode::SUCCESS
 }
 
 /// Discover the preferred Stata installation.
-fn discover_preferred() {
+fn discover_preferred() -> ExitCode {
     if let Some(installation) = select_installation() {
         println!("{}", installation.entry_path.display());
-        return;
+        return ExitCode::SUCCESS;
     }
 
     // Fall back to the saved configuration.
@@ -66,44 +71,57 @@ fn discover_preferred() {
         Ok(Some(path)) => match StataDiscovery.discover_from_path(&path) {
             Some(installation) => {
                 println!("{}", installation.entry_path.display());
+                ExitCode::SUCCESS
             }
             None => {
                 eprintln!("Configured Stata installation is invalid.");
+                EXIT_INVALID_PATH.into()
             }
         },
         Ok(None) => {
             eprintln!("No suitable Stata installation found.");
+            EXIT_NOT_FOUND.into()
         }
         Err(err) => {
             eprintln!("Failed to read configuration: {}", err);
+            EXIT_CONFIG_ERROR.into()
         }
     }
 }
 
 /// Select and persist a Stata installation.
-fn use_installation(path: Option<PathBuf>) {
+fn use_installation(path: Option<PathBuf>) -> ExitCode {
     let installation = match path {
-        Some(path) => StataDiscovery.discover_from_path(&path),
-        None => select_installation(),
-    };
-
-    let Some(installation) = installation else {
-        eprintln!("No valid Stata installation found.");
-        return;
+        Some(path) => match StataDiscovery.discover_from_path(&path) {
+            Some(installation) => installation,
+            None => {
+                eprintln!("Invalid Stata installation: {}", path.display());
+                return EXIT_INVALID_PATH.into();
+            }
+        },
+        None => match select_installation() {
+            Some(installation) => installation,
+            None => {
+                eprintln!("No suitable Stata installation found.");
+                return EXIT_NOT_FOUND.into();
+            }
+        },
     };
 
     match StataBridgeConfig::set_stata_path(installation.entry_path.clone()) {
         Ok(()) => {
             println!("Used: {}", installation.entry_path.display());
+            ExitCode::SUCCESS
         }
         Err(err) => {
             eprintln!("Failed to save configuration: {}", err);
+            EXIT_CONFIG_ERROR.into()
         }
     }
 }
 
 /// Dispatch discovery subcommands.
-pub fn run(args: DiscoveryArgs) {
+pub fn run(args: DiscoveryArgs) -> ExitCode {
     match args.command {
         Some(DiscoveryCommand::All) => discover_all(),
         Some(DiscoveryCommand::Use { path }) => use_installation(path),

@@ -1,5 +1,7 @@
 mod cli;
 
-fn main() {
-    cli::run();
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    cli::run()
 }
