@@ -2,13 +2,16 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::error::StataError;
 use crate::protocol::{
-    EventKind, PROTOCOL_VERSION, Request, RequestId, RequestMethod, ResponseResult, TaskId,
+    EventKind, MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk, PROTOCOL_VERSION,
+    Request, RequestId, RequestMethod, ResponseResult, STREAMING_PROTOCOL_VERSION, TaskId,
     WorkerMessage,
 };
 use crate::runtime::StataResult;
@@ -61,6 +64,7 @@ pub struct StataSession {
     shared: Arc<Shared>,
     config: StataSessionConfig,
     last_task: Option<StataTask>,
+    streaming_protocol_version: Option<u32>,
 }
 
 /// A handle to one submitted Stata command.
@@ -85,10 +89,29 @@ pub struct StataTask {
     request_timeout: Duration,
 }
 
+/// The single consumer for a streaming task's output.
+///
+/// Dropping the consumer discards unread fragments but lets the task continue.
+/// Waiting for the task result and sending an interrupt work independently of
+/// the consumer. A successful result already contains the full streamed text.
+pub struct StataOutput {
+    task: StataTask,
+    receiver: mpsc::Receiver<OutputChunk>,
+}
+
+struct OutputDispatch {
+    sender: mpsc::Sender<OutputChunk>,
+    next_sequence: u64,
+    total_bytes: usize,
+    digest: Sha256,
+    ended: bool,
+}
+
 struct ActiveTask {
     id: TaskId,
     result: Completion<StataResult>,
     started: bool,
+    output: Option<OutputDispatch>,
 }
 
 struct PendingControl {
@@ -143,14 +166,15 @@ impl StataSession {
                 .into(),
             ));
         }
-        worker
-            .wait_ready(config.initialization_timeout)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidData | io::ErrorKind::TimedOut => {
-                    StataError::transport(error, "waiting for Stata initialization")
-                }
-                _ => StataError::Initialization(error.into()),
-            })?;
+        let ready =
+            worker
+                .wait_ready(config.initialization_timeout)
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::InvalidData | io::ErrorKind::TimedOut => {
+                        StataError::transport(error, "waiting for Stata initialization")
+                    }
+                    _ => StataError::Initialization(error.into()),
+                })?;
         let (sender, receiver) = worker
             .take_io()
             .map_err(|error| StataError::Initialization(error.into()))?;
@@ -177,6 +201,7 @@ impl StataSession {
             shared,
             config,
             last_task: None,
+            streaming_protocol_version: ready.streaming_protocol_version,
         })
     }
 
@@ -209,14 +234,68 @@ impl StataSession {
     /// failure during submission closes the connection because the worker may
     /// have received a partial request.
     pub fn execute_async(&mut self, command: impl Into<String>) -> Result<StataTask, StataError> {
+        self.submit(command.into(), None)
+    }
+
+    /// Whether the worker advertised the streaming protocol supported by this session.
+    pub fn supports_streaming(&self) -> bool {
+        self.streaming_protocol_version == Some(STREAMING_PROTOCOL_VERSION)
+    }
+
+    /// Submit a command and return both its task handle and its live output.
+    ///
+    /// Returns an error before sending the command if the worker did not
+    /// advertise a compatible streaming protocol version.
+    pub fn execute_streaming(
+        &mut self,
+        command: impl Into<String>,
+    ) -> Result<(StataTask, StataOutput), StataError> {
+        // Dispatch enforces per-task byte and chunk limits and never waits
+        // for the application to receive output.
+        let (sender, receiver) = mpsc::channel();
+        let task = self.submit(
+            command.into(),
+            Some(OutputDispatch {
+                sender,
+                next_sequence: 0,
+                total_bytes: 0,
+                digest: Sha256::new(),
+                ended: false,
+            }),
+        )?;
+        let output = StataOutput {
+            task: task.clone(),
+            receiver,
+        };
+        Ok((task, output))
+    }
+
+    fn submit(
+        &mut self,
+        command: String,
+        output: Option<OutputDispatch>,
+    ) -> Result<StataTask, StataError> {
         if self.worker.is_none() {
             return Err(StataError::Closed);
         }
-        let command = command.into();
         let mut state = self.shared.lock();
         state.ensure_open()?;
         if state.active.is_some() {
             return Err(StataError::Busy);
+        }
+        if output.is_some() && !self.supports_streaming() {
+            let message = match self.streaming_protocol_version {
+                Some(version) => format!(
+                    "Worker advertises streaming protocol version {version}; required version is {STREAMING_PROTOCOL_VERSION}"
+                ),
+                None => format!(
+                    "Worker did not advertise a streaming protocol version; required version is {STREAMING_PROTOCOL_VERSION}"
+                ),
+            };
+            return Err(StataError::WorkerRejected {
+                code: "unsupported_streaming_protocol".into(),
+                message,
+            });
         }
         let id = state.allocate_id()?;
         let task = StataTask {
@@ -225,19 +304,25 @@ impl StataSession {
             shared: Arc::clone(&self.shared),
             request_timeout: self.config.request_timeout,
         };
-        self.shared.send(
-            &mut state,
-            id,
+        let method = if output.is_some() {
+            RequestMethod::ExecuteStreaming {
+                task_id: id,
+                command,
+                streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
+            }
+        } else {
             RequestMethod::Execute {
                 task_id: id,
                 command,
-            },
-            self.config.request_timeout,
-        )?;
+            }
+        };
+        self.shared
+            .send(&mut state, id, method, self.config.request_timeout)?;
         state.active = Some(ActiveTask {
             id,
             result: Arc::clone(&task.result),
             started: false,
+            output,
         });
         self.last_task = Some(task.clone());
         Ok(task)
@@ -381,7 +466,42 @@ impl StataTask {
     }
 }
 
+impl StataOutput {
+    /// Receive the next fragment using the session's request timeout.
+    pub fn next_chunk(&mut self) -> Result<Option<OutputChunk>, StataError> {
+        self.next_chunk_timeout(self.task.request_timeout)
+    }
+
+    /// Wait for the next fragment. A timeout leaves the stream usable.
+    ///
+    /// Buffered fragments are returned before a terminal error. Returns
+    /// `Ok(None)` after all fragments of a successful execution are read.
+    pub fn next_chunk_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<OutputChunk>, StataError> {
+        self.task
+            .shared
+            .wait(Instant::now(), timeout, "waiting for Stata output", |_| {
+                if let Ok(chunk) = self.receiver.try_recv() {
+                    return Some(Ok(Some(chunk)));
+                }
+                self.task.result.get().map(|result| match result {
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error.clone()),
+                })
+            })
+    }
+}
+
 impl State {
+    fn started_output(&mut self, task_id: TaskId) -> Option<&mut OutputDispatch> {
+        self.active
+            .as_mut()
+            .filter(|active| active.id == task_id && active.started)
+            .and_then(|active| active.output.as_mut())
+    }
+
     fn ensure_open(&self) -> Result<(), StataError> {
         if let Some(error) = &self.failure {
             Err(error.clone())
@@ -526,6 +646,54 @@ impl Shared {
                         })?;
                     active.started = true;
                 }
+                EventKind::OutputChunk(chunk) => {
+                    let output = state.started_output(chunk.task_id).ok_or_else(|| {
+                        StataError::Protocol(format!(
+                            "unexpected output for task {}",
+                            chunk.task_id
+                        ))
+                    })?;
+                    if output.ended {
+                        return Err(StataError::Protocol(format!(
+                            "output chunk after OutputEnd for task {}",
+                            chunk.task_id
+                        )));
+                    }
+                    if output.next_sequence != chunk.sequence
+                        || chunk.output.is_empty()
+                        || chunk.output.len() > MAX_CHUNK_BYTES
+                        || output.next_sequence >= MAX_STREAM_CHUNKS
+                        || chunk.output.len() > MAX_STREAM_BYTES - output.total_bytes
+                    {
+                        return Err(StataError::Protocol(format!(
+                            "invalid output chunk for task {}",
+                            chunk.task_id
+                        )));
+                    }
+                    output.next_sequence += 1;
+                    output.total_bytes += chunk.output.len();
+                    output.digest.update(chunk.output.as_bytes());
+                    let _ = output.sender.send(chunk);
+                }
+                EventKind::OutputEnd {
+                    task_id,
+                    next_sequence,
+                } => {
+                    let output = state.started_output(task_id).ok_or_else(|| {
+                        StataError::Protocol(format!("unexpected OutputEnd for task {task_id}"))
+                    })?;
+                    if output.ended {
+                        return Err(StataError::Protocol(format!(
+                            "duplicate OutputEnd for task {task_id}"
+                        )));
+                    }
+                    if output.next_sequence != next_sequence {
+                        return Err(StataError::Protocol(format!(
+                            "invalid OutputEnd sequence for task {task_id}"
+                        )));
+                    }
+                    output.ended = true;
+                }
                 EventKind::Ready { .. } => {
                     return Err(StataError::Protocol("duplicate Ready event".into()));
                 }
@@ -551,6 +719,27 @@ impl Shared {
                             )));
                         }
                     };
+                    if let (Some(active), Ok(result)) = (&state.active, &result)
+                        && let Some(stream) = &active.output
+                    {
+                        if !stream.ended {
+                            return Err(StataError::Protocol(format!(
+                                "execution response before OutputEnd for task {id}"
+                            )));
+                        }
+                        if stream.total_bytes != result.output.len() {
+                            return Err(StataError::Protocol(format!(
+                                "stream length differs from execution output for task {id}"
+                            )));
+                        }
+                        if stream.digest.clone().finalize()
+                            != Sha256::digest(result.output.as_bytes())
+                        {
+                            return Err(StataError::Protocol(format!(
+                                "stream content differs from execution output for task {id}"
+                            )));
+                        }
+                    }
                     if let Some(active) = state.active.take() {
                         let _ = active.result.set(result);
                     }

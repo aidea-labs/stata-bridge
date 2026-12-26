@@ -1,12 +1,19 @@
 use std::ffi::{CStr, CString, c_char};
-use std::sync::{Arc, Mutex};
+use std::io;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use crate::discovery::StataInstallation;
 use crate::ffi::{
     StataClearOutputBuffer, StataExecute, StataGetOutputBuffer, StataMain, StataSetBreak,
-    StataShutdown,
+    StataSetOutputBufferSize, StataShutdown,
 };
 use crate::loader::StataLoader;
+use crate::protocol::{MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod streaming_identity;
 
 /// Represents a native Stata runtime.
 pub struct StataRuntime {
@@ -18,6 +25,7 @@ pub struct StataRuntime {
 
     /// Whether the runtime has been initialized.
     initialized: bool,
+    verified_streaming: bool,
 
     interrupt: Option<Arc<InterruptState>>,
 }
@@ -86,7 +94,8 @@ impl StataRuntime {
     ///
     /// # Safety
     /// The caller must ensure that the native library is trusted
-    /// and that environment modification is safe. If interrupt handles
+    /// and that environment modification is safe. The caller must prevent
+    /// concurrent changes to the installed library and native code mappings. If interrupt handles
     /// outlive the runtime, the last handle's thread may unload the library.
     /// The caller must ensure that the library can be unloaded there.
     pub unsafe fn new(installation: StataInstallation) -> Result<Self, Box<dyn std::error::Error>> {
@@ -101,14 +110,20 @@ impl StataRuntime {
             std::env::set_var("SYSDIR_STATA", &installation.install_dir);
         }
 
-        // Load the native library.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let candidate = streaming_identity::Candidate::open(library_path);
         let loader = unsafe { StataLoader::new(library_path)? };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let verified_streaming = candidate.is_some_and(|candidate| candidate.matches(&loader));
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let verified_streaming = false;
 
         // Construct the runtime instance.
         Ok(Self {
             installation,
             loader: Arc::new(loader),
             initialized: false,
+            verified_streaming,
             interrupt: None,
         })
     }
@@ -220,48 +235,10 @@ impl StataRuntime {
         command: &str,
         on_start: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<StataResult, Box<dyn std::error::Error>> {
-        // Ensure that Stata has been initialized.
-        if !self.initialized {
-            return Err("Stata runtime is not initialized".into());
-        }
-
-        // Resolve native functions.
-        let execute = unsafe {
-            self.loader
-                .get_symbol::<StataExecute>(b"StataSO_Execute\0")?
-        };
-
-        let get_output = unsafe {
-            self.loader
-                .get_symbol::<StataGetOutputBuffer>(b"StataSO_GetOutputBuffer\0")?
-        };
-
-        let clear_output = unsafe {
-            self.loader
-                .get_symbol::<StataClearOutputBuffer>(b"StataSO_ClearOutputBuffer\0")?
-        };
-
-        // Convert the command to a C-compatible string.
+        let (execute, get_output, clear_output) = self.command_functions()?;
         let command = CString::new(command)?;
-
-        // Clear previous output.
-        unsafe {
-            clear_output();
-        }
-
-        // Execute the command.
-        if let Some(interrupt) = &self.interrupt {
-            let mut phase = interrupt.phase.lock().unwrap();
-            on_start()?;
-            *phase = InterruptPhase::Executing;
-        } else {
-            on_start()?;
-        }
-        let return_code = unsafe { execute(command.as_ptr(), 0) };
-        if let Some(interrupt) = &self.interrupt {
-            // Wait for any in-flight break request before calling Stata again.
-            *interrupt.phase.lock().unwrap() = InterruptPhase::Idle;
-        }
+        unsafe { clear_output() };
+        let return_code = self.run_command(on_start, || unsafe { execute(command.as_ptr(), 0) })?;
 
         // Collect output from the native buffer.
         let mut output = String::new();
@@ -289,6 +266,126 @@ impl StataRuntime {
             return_code,
             output,
         })
+    }
+
+    /// Whether this runtime matches the native build verified for streaming.
+    pub fn supports_streaming(&self) -> bool {
+        self.verified_streaming
+    }
+
+    /// Execute and emit ordered UTF-8 fragments while the native command runs.
+    ///
+    /// The output callback runs on a dedicated reader thread and must return
+    /// promptly. Its fragments together equal the output in a successful result.
+    /// The capture fails explicitly if the task exceeds 8 MiB or 65,536 fragments.
+    ///
+    /// # Safety
+    ///
+    /// The requirements of [Self::execute] apply. The caller must also ensure
+    /// the runtime uses the default output buffer configuration. The bridge
+    /// verifies the binary against the tested build. This identifies the
+    /// scope of the experiments, not a vendor threading guarantee. The dedicated
+    /// thread is the sole caller of the native getter until it is joined.
+    pub unsafe fn execute_streaming(
+        &mut self,
+        command: &str,
+        on_start: impl FnOnce() -> io::Result<()>,
+        on_output: impl FnMut(&str) -> io::Result<()> + Send,
+    ) -> Result<StataResult, Box<dyn std::error::Error>> {
+        if !self.supports_streaming() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unverified native streaming build",
+            )
+            .into());
+        }
+        let (execute, get_output, clear_output) = self.command_functions()?;
+        let set_size = unsafe {
+            *self
+                .loader
+                .get_symbol::<StataSetOutputBufferSize>(b"StataSO_SetOutputBufferSz\0")?
+        };
+        let command = CString::new(command)?;
+        // Allow native bursts above the bridge limit to be detected before the
+        // Stata buffer starts discarding old lines.
+        unsafe {
+            set_size(2 * MAX_STREAM_BYTES);
+            clear_output();
+        }
+
+        let result = thread::scope(|scope| -> io::Result<StataResult> {
+            let (stop, running) = mpsc::channel();
+            let (start, started) = mpsc::channel();
+            let reader = thread::Builder::new()
+                .name("stata-output".into())
+                .spawn_scoped(scope, move || {
+                    if started.recv().is_err() {
+                        return Ok(String::new());
+                    }
+                    capture_output(get_output, running, on_output)
+                })?;
+            let return_code = self.run_command(
+                move || {
+                    on_start()?;
+                    start.send(()).map_err(io::Error::other)
+                },
+                || unsafe { execute(command.as_ptr(), 0) },
+            );
+            // The reader performs its final drain after Execute and any
+            // in-flight break have returned.
+            drop(stop);
+            let output = reader
+                .join()
+                .map_err(|_| io::Error::other("Stata output reader panicked"))??;
+            Ok(StataResult {
+                return_code: return_code?,
+                output,
+            })
+        });
+
+        unsafe {
+            set_size(2 * 1024 * 1024);
+            clear_output();
+        }
+        Ok(result?)
+    }
+
+    fn command_functions(
+        &self,
+    ) -> Result<
+        (StataExecute, StataGetOutputBuffer, StataClearOutputBuffer),
+        Box<dyn std::error::Error>,
+    > {
+        if !self.initialized {
+            return Err("Stata runtime is not initialized".into());
+        }
+        unsafe {
+            Ok((
+                *self.loader.get_symbol(b"StataSO_Execute\0")?,
+                *self.loader.get_symbol(b"StataSO_GetOutputBuffer\0")?,
+                *self.loader.get_symbol(b"StataSO_ClearOutputBuffer\0")?,
+            ))
+        }
+    }
+
+    fn run_command(
+        &self,
+        on_start: impl FnOnce() -> io::Result<()>,
+        execute: impl FnOnce() -> i32,
+    ) -> io::Result<i32> {
+        if let Some(interrupt) = &self.interrupt {
+            let mut phase = interrupt.phase.lock().unwrap();
+            on_start()?;
+            *phase = InterruptPhase::Executing;
+        } else {
+            on_start()?;
+        }
+        let return_code = execute();
+        if let Some(interrupt) = &self.interrupt {
+            // Wait for any in-flight break request before touching Stata again.
+            *interrupt.phase.lock().unwrap() = InterruptPhase::Idle;
+        }
+        Ok(return_code)
     }
 
     /// Shut down the native Stata runtime.
@@ -332,5 +429,110 @@ impl StataRuntime {
 impl Drop for StataRuntime {
     fn drop(&mut self) {
         self.close_interrupt();
+    }
+}
+
+fn capture_output(
+    get_output: StataGetOutputBuffer,
+    running: mpsc::Receiver<()>,
+    mut emit: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<String> {
+    const INTERVAL: Duration = Duration::from_millis(15);
+    let mut output = String::new();
+    let mut bytes = Vec::new();
+    let mut chunks = 0;
+    loop {
+        let finished = running
+            .recv_timeout(INTERVAL)
+            .is_err_and(|error| error == mpsc::RecvTimeoutError::Disconnected);
+        // On the verified build the getter drains the native deque into a
+        // separate string. Append does not change that string. Only this
+        // thread calls the getter and the owner waits before clearing it.
+        let ptr = unsafe { get_output() };
+        if !ptr.is_null() {
+            let incoming = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+            if output.len() + bytes.len() + incoming.len() > MAX_STREAM_BYTES {
+                return Err(output_limit());
+            }
+            bytes.extend_from_slice(incoming);
+        }
+        let decoded = decode_output(&mut bytes, finished);
+        if output.len() + decoded.len() > MAX_STREAM_BYTES {
+            return Err(output_limit());
+        }
+        let mut remaining = decoded.as_str();
+        while !remaining.is_empty() {
+            let end = remaining.floor_char_boundary(MAX_CHUNK_BYTES.min(remaining.len()));
+            let chunk = &remaining[..end];
+            chunks += 1;
+            if chunks > MAX_STREAM_CHUNKS {
+                return Err(output_limit());
+            }
+            emit(chunk)?;
+            output.push_str(chunk);
+            remaining = &remaining[end..];
+        }
+        if finished {
+            return Ok(output);
+        }
+    }
+}
+
+fn output_limit() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        "Stata streaming output exceeded its capture limit",
+    )
+}
+
+fn decode_output(bytes: &mut Vec<u8>, finished: bool) -> String {
+    let mut decoded = String::new();
+    let mut remaining = bytes.as_slice();
+    loop {
+        match std::str::from_utf8(remaining) {
+            Ok(text) => {
+                decoded.push_str(text);
+                remaining = &[];
+                break;
+            }
+            Err(error) => {
+                let (prefix, tail) = remaining.split_at(error.valid_up_to());
+                decoded.push_str(std::str::from_utf8(prefix).expect("validated UTF-8 prefix"));
+                match error.error_len() {
+                    Some(length) => {
+                        decoded.push(char::REPLACEMENT_CHARACTER);
+                        remaining = &tail[length..];
+                    }
+                    None if finished => {
+                        decoded.push(char::REPLACEMENT_CHARACTER);
+                        remaining = &[];
+                        break;
+                    }
+                    None => {
+                        remaining = tail;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let consumed = bytes.len() - remaining.len();
+    bytes.drain(..consumed);
+    decoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_output;
+
+    #[test]
+    fn decodes_utf8_across_native_reads_and_replaces_invalid_bytes() {
+        let mut bytes = b"before \xe4\xb8".to_vec();
+        assert_eq!(decode_output(&mut bytes, false), "before ");
+        assert_eq!(bytes, b"\xe4\xb8");
+        bytes.extend_from_slice(b"\xad\xff\xe6");
+        assert_eq!(decode_output(&mut bytes, false), "中�");
+        assert_eq!(decode_output(&mut bytes, true), "�");
+        assert!(bytes.is_empty());
     }
 }
