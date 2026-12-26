@@ -1,10 +1,6 @@
 use std::path::Path;
 
-use super::base::{
-    StataDiscovery,
-    StataInstallation,
-    StataEdition,
-};
+use super::base::{StataDiscovery, StataEdition, StataInstallation};
 
 /// Stata discovery implementation for macOS.
 pub struct MacOSDiscovery;
@@ -16,10 +12,7 @@ impl StataDiscovery for MacOSDiscovery {
     }
 
     /// Discover a Stata installation from a specified path.
-    fn discover_from_path(
-        &self,
-        path: &Path,
-    ) -> Option<StataInstallation> {
+    fn discover_from_path(&self, path: &Path) -> Option<StataInstallation> {
         // Check whether the specified path exists.
         if !path.exists() {
             return None;
@@ -71,7 +64,7 @@ impl StataDiscovery for MacOSDiscovery {
         let executable = path
             .join("Contents/MacOS")
             .join(format!("stata-{}", suffix));
-        
+
         // Reject installations without an executable.
         if !executable.is_file() {
             return None;
@@ -81,10 +74,10 @@ impl StataDiscovery for MacOSDiscovery {
         let library = path
             .join("Contents/MacOS")
             .join(format!("libstata-{}.dylib", suffix));
-        
+
         // Locate the Stata license file.
         let license = install_dir.join("stata.lic");
-        
+
         // Return the discovered Stata installation information.
         Some(StataInstallation {
             version,

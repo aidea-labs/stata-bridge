@@ -1,5 +1,5 @@
-use std::path::Path;
 use libloading::Library;
+use std::path::Path;
 
 /// Native Stata dynamic library loader.
 pub struct StataLoader {
@@ -13,13 +13,9 @@ impl StataLoader {
     /// # Safety
     /// The caller must ensure that the library is trusted
     /// and safe to load and unload.
-    pub unsafe fn new(
-        library_path: &Path,
-    ) -> Result<Self, libloading::Error> {
+    pub unsafe fn new(library_path: &Path) -> Result<Self, libloading::Error> {
         // Load the native dynamic library.
-        let library = unsafe {
-            Library::new(library_path)?
-        };
+        let library = unsafe { Library::new(library_path)? };
 
         // Return the loader instance.
         Ok(Self { library })
@@ -43,8 +39,6 @@ impl StataLoader {
         &self,
         name: &[u8],
     ) -> Result<libloading::Symbol<'_, T>, libloading::Error> {
-        unsafe {
-            self.library.get::<T>(name)
-        }
+        unsafe { self.library.get::<T>(name) }
     }
 }
