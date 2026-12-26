@@ -12,6 +12,7 @@ use crate::protocol::{
     Event, EventKind, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, PROTOCOL_VERSION, Request, RequestId,
     Response, WorkerMessage,
 };
+use crate::sandbox::{self, SandboxPolicy, SandboxStartup, SandboxedWorkerConfig};
 
 /// Manages an independent Stata worker process and its JSON Lines connection.
 pub struct StataWorker {
@@ -19,6 +20,7 @@ pub struct StataWorker {
     sender: StataWorkerSender,
     receiver: Option<StataWorkerReceiver>,
     ready: Option<Event>,
+    sandbox_temp: Option<sandbox::WorkerTemp>,
 }
 
 /// The sending half of a worker connection, borrowed through [StataWorker::split_io].
@@ -57,6 +59,14 @@ impl StataWorkerConfig {
             current_dir: None,
         }
     }
+
+    /// Require operating-system isolation for this launch.
+    pub fn with_sandbox(self, policy: SandboxPolicy) -> SandboxedWorkerConfig {
+        SandboxedWorkerConfig {
+            worker: self,
+            policy,
+        }
+    }
 }
 
 impl StataWorker {
@@ -70,8 +80,45 @@ impl StataWorker {
     /// Paths are resolved relative to the host before setting the child's directory.
     /// The returned worker may still be initializing.
     pub fn spawn_with_config(config: &StataWorkerConfig) -> io::Result<Self> {
+        let mut command = Self::configured_command(config, false)?;
+        Self::spawn_command(&mut command)
+    }
+
+    /// Spawn the bundled worker under a required sandbox policy.
+    ///
+    /// Returns only after the worker confirms that isolation is active. Stata
+    /// initialization is still asynchronous. Use [Self::wait_ready] or attach
+    /// a session to wait for Stata. The worker executable must be a trusted,
+    /// sandbox-aware `stata-worker` binary.
+    pub fn spawn_sandboxed(config: &SandboxedWorkerConfig) -> io::Result<Self> {
+        let mut command = Self::configured_command(&config.worker, true)?;
+        let temp = sandbox::prepare(&mut command, config)?;
+        let mut worker = Self::spawn_with_stdio(&mut command, Stdio::null())?;
+        worker.sandbox_temp = Some(temp);
+        let deadline = Deadline::new(Duration::from_secs(10));
+        let startup: SandboxStartup =
+            worker.split_io().1.read_frame(&deadline)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "worker exited before confirming sandbox activation",
+                )
+            })?;
+        startup.into_result()?;
+        Ok(worker)
+    }
+
+    fn configured_command(config: &StataWorkerConfig, sandboxed: bool) -> io::Result<Command> {
         let installation = &config.installation;
-        let mut command = Command::new(path::absolute(&config.executable)?);
+        let executable = if sandboxed {
+            config.executable.canonicalize()?
+        } else {
+            path::absolute(&config.executable)?
+        };
+        let mut command = Command::new(executable);
+        if sandboxed {
+            // Avoid inheriting credentials, loader overrides or Stata startup settings.
+            command.env_clear();
+        }
         command
             .env(
                 "STATA_BRIDGE_INSTALL_DIR",
@@ -99,17 +146,21 @@ impl StataWorker {
         if let Some(directory) = &config.current_dir {
             command.current_dir(directory);
         }
-        Self::spawn_command(&mut command)
+        Ok(command)
     }
 
     /// Spawn a configured command as a worker, replacing its stdio settings.
     ///
     /// This allows setting the child's environment and working directory.
     pub fn spawn_command(command: &mut Command) -> io::Result<Self> {
+        Self::spawn_with_stdio(command, Stdio::inherit())
+    }
+
+    fn spawn_with_stdio(command: &mut Command, stderr: Stdio) -> io::Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()?;
         let worker = Self {
             sender: StataWorkerSender {
@@ -123,6 +174,7 @@ impl StataWorker {
                 pending: VecDeque::new(),
             }),
             ready: None,
+            sandbox_temp: None,
             child,
         };
         // The worker owns the process before pipe setup, so Drop reaps it
@@ -253,7 +305,9 @@ impl StataWorker {
     /// Use [Self::wait_timeout] when process exit needs a deadline.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.close_input();
-        self.child.wait()
+        let status = self.child.wait()?;
+        self.sandbox_temp.take();
+        Ok(status)
     }
 
     /// Close the request pipe and wait up to the given timeout for process exit.
@@ -264,6 +318,7 @@ impl StataWorker {
         let deadline = Deadline::new(timeout);
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.sandbox_temp.take();
                 return Ok(status);
             }
             thread::sleep(deadline.remaining()?.min(Duration::from_millis(10)));
@@ -277,12 +332,14 @@ impl StataWorker {
     pub fn terminate(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.child.try_wait()? {
             self.close_input();
+            self.sandbox_temp.take();
             return Ok(status);
         }
         if let Err(error) = self.child.kill() {
             // The worker may have exited between try_wait and kill.
             let status = self.child.try_wait()?.ok_or(error)?;
             self.close_input();
+            self.sandbox_temp.take();
             return Ok(status);
         }
         self.wait()
@@ -430,6 +487,26 @@ impl StataWorkerReceiver {
     }
 
     fn read_message(&mut self, deadline: &Deadline) -> io::Result<Option<WorkerMessage>> {
+        let Some(message) = self.read_frame(deadline)? else {
+            return Ok(None);
+        };
+        let version = match &message {
+            WorkerMessage::Event(event) => event.version,
+            WorkerMessage::Response(response) => response.version,
+        };
+        if version != PROTOCOL_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported worker protocol version {version}"),
+            ));
+        }
+        Ok(Some(message))
+    }
+
+    fn read_frame<T: serde::de::DeserializeOwned>(
+        &mut self,
+        deadline: &Deadline,
+    ) -> io::Result<Option<T>> {
         if self.oversized {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -467,18 +544,7 @@ impl StataWorkerReceiver {
             if complete {
                 let result = decode_frame(&self.partial);
                 self.partial.clear();
-                let message = result?;
-                let version = match &message {
-                    WorkerMessage::Event(event) => event.version,
-                    WorkerMessage::Response(response) => response.version,
-                };
-                if version != PROTOCOL_VERSION {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unsupported worker protocol version {version}"),
-                    ));
-                }
-                return Ok(Some(message));
+                return result.map(Some);
             }
             deadline.remaining()?;
         }

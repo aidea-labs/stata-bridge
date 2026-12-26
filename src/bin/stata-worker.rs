@@ -323,6 +323,8 @@ fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Sandbox activation must precede all Stata startup and input processing.
+    let sandboxed = unsafe { stata_bridge::sandbox::enter_worker_sandbox()? };
     let (input, mut output) = protocol_streams()?;
     set_nonblocking(&output)?;
     let installation = installation()?;
@@ -336,10 +338,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string());
 
     let streaming = runtime.supports_streaming();
-    // The pipe paths and native commands were verified on the same installed
-    // runtime used by the streaming capability check.
+    // Graphics requires reopening its pipes through /dev/fd, which the
+    // sandbox profile does not grant.
     let mut session_id = [0; 16];
-    let graphics = streaming && getrandom::fill(&mut session_id).is_ok();
+    let graphics = !sandboxed && streaming && getrandom::fill(&mut session_id).is_ok();
     let connection = Arc::new(Connection::default());
     connection.outbox.task(
         WorkerMessage::Event(Event {
