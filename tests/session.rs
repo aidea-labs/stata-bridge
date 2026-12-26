@@ -324,6 +324,7 @@ fn reports_spawn_failure() {
     let installation = StataInstallation {
         version: "19".into(),
         edition: StataEdition::MP,
+        entry_path: directory.0.join("stata-mp"),
         install_dir: directory.0.clone(),
         executable: directory.0.join("stata-mp"),
         library: None,

@@ -18,6 +18,9 @@ pub struct StataInstallation {
     /// Stata edition, e.g. MP or SE.
     pub edition: StataEdition,
 
+    /// Platform-specific entry path of the Stata installation.
+    pub entry_path: PathBuf,
+
     /// Root directory of the Stata installation.
     pub install_dir: PathBuf,
 
