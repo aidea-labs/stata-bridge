@@ -32,3 +32,5 @@ pub use protocol::OutputChunk;
 pub use runtime::StataResult;
 pub use session::{StataOutput, StataSession, StataSessionConfig, StataTask};
 pub use worker::StataWorkerConfig;
+
+pub mod config;

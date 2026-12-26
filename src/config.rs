@@ -1,0 +1,77 @@
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StataBridgeConfig {
+    pub stata_path: Option<PathBuf>,
+}
+
+impl StataBridgeConfig {
+    /// Get the configuration file path.
+    pub fn config_path() -> io::Result<PathBuf> {
+        let dirs = ProjectDirs::from("com", "aidea-labs", "stata-bridge").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Unable to determine configuration directory",
+            )
+        })?;
+
+        Ok(dirs.config_dir().join("config.toml"))
+    }
+
+    /// Load the configuration from disk.
+    pub fn load() -> io::Result<Self> {
+        let path = Self::config_path()?;
+
+        match fs::read_to_string(path) {
+            Ok(content) => toml::from_str(&content)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Save the configuration to disk.
+    pub fn save(&self) -> io::Result<()> {
+        let path = Self::config_path()?;
+
+        // Create the configuration directory if necessary.
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        // Serialize the configuration to TOML.
+        let content = toml::to_string_pretty(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+        fs::write(path, content)
+    }
+
+    /// Reset the configuration to its default state.
+    pub fn reset() -> io::Result<()> {
+        let path = Self::config_path()?;
+
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Set and persist the Stata installation path.
+    pub fn set_stata_path(path: PathBuf) -> io::Result<()> {
+        let mut config = Self::load()?;
+        config.stata_path = Some(path);
+        config.save()
+    }
+
+    /// Get the configured Stata installation path.
+    pub fn get_stata_path() -> io::Result<Option<PathBuf>> {
+        let config = Self::load()?;
+        Ok(config.stata_path)
+    }
+}

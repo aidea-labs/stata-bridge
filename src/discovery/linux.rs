@@ -130,13 +130,17 @@ impl StataDiscovery for LinuxDiscovery {
         installations
     }
 
-    /// Validate and parse a specified Stata installation.
+    /// Validate and parse a Stata installation directory or executable.
     fn discover_from_path(&self, path: &Path) -> Option<StataInstallation> {
-        let install_dir = fs::canonicalize(path).ok()?;
+        let path = fs::canonicalize(path).ok()?;
 
-        if !install_dir.is_dir() {
+        let (install_dir, specified_executable) = if path.is_dir() {
+            (path.clone(), None)
+        } else if path.is_file() {
+            (path.parent()?.to_path_buf(), Some(path.as_path()))
+        } else {
             return None;
-        }
+        };
 
         let version = Self::detect_version(&install_dir)?;
 
@@ -145,6 +149,13 @@ impl StataDiscovery for LinuxDiscovery {
 
             if !executable.is_file() {
                 continue;
+            }
+
+            // Preserve the explicitly selected edition.
+            if let Some(specified) = specified_executable {
+                if executable != specified {
+                    continue;
+                }
             }
 
             let library = install_dir.join(lib_name);
