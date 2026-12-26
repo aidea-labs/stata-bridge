@@ -48,7 +48,15 @@ and closes the connection if it cannot write a frame within 10 seconds.
 
 ### Native behavior
 
-Streaming is enabled for the tested macOS ARM64 StataNow MP 19.5.015 build.
+Streaming is enabled on macOS ARM64 for the tested StataNow MP 19.5.015
+universal library with SHA-256
+`0837414ba28284a3ed6be0eab8405aa8dcb50e7696911d8d3e9bff3dea2fd944`.
+The bridge fingerprints the file through a descriptor kept open during loading
+and checks that macOS mapped each required native function from that file.
+If verification fails, synchronous execution remains available when the
+library implements the synchronous interface. The fingerprint identifies the
+build used in the tests. Native threading behavior still depends on Stata.
+
 Stata runs on its existing main thread. One output thread drains
 `StataSO_GetOutputBuffer` about every 15 ms and once after execution returns.
 The installed PyStata uses an output thread with the same polling interval,

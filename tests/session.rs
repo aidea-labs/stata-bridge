@@ -923,3 +923,115 @@ printf '%s\n' '{{"kind":"response","message":{{"version":1,"id":1,"type":"execut
         ));
     }
 }
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+#[ignore = "requires a licensed Stata installation and the macOS C toolchain"]
+fn streaming_identifies_the_loaded_library_instead_of_its_version_or_path() {
+    use stata_bridge::protocol::{EventKind, ResponseResult};
+
+    let directory = Directory::new();
+    let mut launch = native_worker(&directory.0);
+    let original = launch.installation.library.as_ref().unwrap();
+    let alternate = directory.0.join(original.file_name().unwrap());
+    let mut compiler = Command::new("cc")
+        .args([
+            "-dynamiclib",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/alternate-stata.c"
+            ),
+            "-o",
+        ])
+        .arg(&alternate)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = compiler.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if start.elapsed() > LIMIT {
+            let _ = compiler.kill();
+            compiler.wait().unwrap();
+            panic!("compiling alternate Stata dylib timed out");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Exercise the fingerprint rather than just the preliminary size check.
+    let original_size = fs::metadata(original).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&alternate)
+        .unwrap()
+        .set_len(original_size)
+        .unwrap();
+
+    let mut verified = StataSession::spawn(&launch, config()).unwrap();
+    assert!(verified.supports_streaming());
+    let (task, mut output) = verified.execute_streaming("display 1+1").unwrap();
+    assert_eq!(
+        collect_live_output(&mut output),
+        successful(task.wait().unwrap())
+    );
+    verified.shutdown().unwrap();
+
+    // Force dyld to select the alternate binary while the advertised path
+    // still refers to the genuine factory image.
+    let app = env::var_os("STATA_APP_PATH")
+        .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into());
+    let override_worker = StataWorker::spawn_command(
+        Command::new(env!("CARGO_BIN_EXE_stata-worker"))
+            .env("STATA_APP_PATH", app)
+            .env("DYLD_LIBRARY_PATH", &directory.0)
+            .current_dir(&directory.0),
+    )
+    .unwrap();
+    let mut overridden = StataSession::with_config(override_worker, config()).unwrap();
+    assert!(!overridden.supports_streaming());
+    assert_eq!(
+        successful(overridden.execute("display 1").unwrap()),
+        "alternate library\n"
+    );
+    overridden.shutdown().unwrap();
+
+    // Keep the genuine version and edition but directly select the different binary.
+    launch.installation.library = Some(alternate);
+    let mut worker = StataWorker::spawn_with_config(&launch).unwrap();
+    let ready = worker.wait_ready(LIMIT).unwrap();
+    assert!(matches!(ready.event, EventKind::Ready { .. }));
+    assert_eq!(ready.streaming, Some(false));
+    assert!(!worker.supports_streaming());
+    let mut session = StataSession::with_config(worker, config()).unwrap();
+    assert!(!session.supports_streaming());
+    assert!(matches!(
+        session.execute_streaming("display 1"),
+        Err(StataError::WorkerRejected { code, .. }) if code == "streaming_not_supported"
+    ));
+    assert_eq!(
+        successful(session.execute("display 1").unwrap()),
+        "alternate library\n"
+    );
+    session.shutdown().unwrap();
+
+    // A raw v1 caller can bypass negotiation. The worker must reject it too.
+    let mut raw = StataWorker::spawn_with_config(&launch).unwrap();
+    raw.wait_ready(LIMIT).unwrap();
+    raw.send_request(
+        &Request {
+            version: PROTOCOL_VERSION,
+            id: 1,
+            method: RequestMethod::ExecuteStreaming {
+                task_id: 1,
+                command: "display 1".into(),
+            },
+        },
+        LIMIT,
+    )
+    .unwrap();
+    assert!(matches!(
+        raw.receive_response(1, LIMIT).unwrap().result,
+        ResponseResult::Error { code, .. } if code == "streaming_not_supported"
+    ));
+}

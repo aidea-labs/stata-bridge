@@ -12,6 +12,9 @@ use crate::ffi::{
 use crate::loader::StataLoader;
 use crate::protocol::{MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod streaming_identity;
+
 /// Represents a native Stata runtime.
 pub struct StataRuntime {
     /// Stata installation information.
@@ -22,6 +25,7 @@ pub struct StataRuntime {
 
     /// Whether the runtime has been initialized.
     initialized: bool,
+    verified_streaming: bool,
 
     interrupt: Option<Arc<InterruptState>>,
 }
@@ -90,7 +94,8 @@ impl StataRuntime {
     ///
     /// # Safety
     /// The caller must ensure that the native library is trusted
-    /// and that environment modification is safe. If interrupt handles
+    /// and that environment modification is safe. The caller must prevent
+    /// concurrent changes to the installed library and native code mappings. If interrupt handles
     /// outlive the runtime, the last handle's thread may unload the library.
     /// The caller must ensure that the library can be unloaded there.
     pub unsafe fn new(installation: StataInstallation) -> Result<Self, Box<dyn std::error::Error>> {
@@ -105,14 +110,20 @@ impl StataRuntime {
             std::env::set_var("SYSDIR_STATA", &installation.install_dir);
         }
 
-        // Load the native library.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let candidate = streaming_identity::Candidate::open(library_path);
         let loader = unsafe { StataLoader::new(library_path)? };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let verified_streaming = candidate.is_some_and(|candidate| candidate.matches(&loader));
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let verified_streaming = false;
 
         // Construct the runtime instance.
         Ok(Self {
             installation,
             loader: Arc::new(loader),
             initialized: false,
+            verified_streaming,
             interrupt: None,
         })
     }
@@ -259,17 +270,7 @@ impl StataRuntime {
 
     /// Whether this runtime matches the native build verified for streaming.
     pub fn supports_streaming(&self) -> bool {
-        cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            && self.installation.version == "19.5.015"
-            && matches!(
-                self.installation.edition,
-                crate::discovery::StataEdition::MP
-            )
-            && unsafe {
-                self.loader
-                    .get_symbol::<StataSetOutputBufferSize>(b"StataSO_SetOutputBufferSz\0")
-                    .is_ok()
-            }
+        self.verified_streaming
     }
 
     /// Execute and emit ordered UTF-8 fragments while the native command runs.
@@ -281,8 +282,9 @@ impl StataRuntime {
     /// # Safety
     ///
     /// The requirements of [Self::execute] apply. The caller must also ensure
-    /// the loaded library has the verified 19.5.015 ARM64 MP buffer behavior
-    /// and is using the default output buffer configuration. The dedicated
+    /// the runtime uses the default output buffer configuration. The bridge
+    /// verifies the binary against the tested build. This identifies the
+    /// scope of the experiments, not a vendor threading guarantee. The dedicated
     /// thread is the sole caller of the native getter until it is joined.
     pub unsafe fn execute_streaming(
         &mut self,
