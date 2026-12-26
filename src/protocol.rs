@@ -9,7 +9,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const STREAMING_PROTOCOL_VERSION: u32 = 1;
 
 /// Version of the negotiated fileless graphics protocol.
-pub const GRAPHICS_PROTOCOL_VERSION: u32 = 1;
+pub const GRAPHICS_PROTOCOL_VERSION: u32 = 2;
 
 #[doc(hidden)]
 pub const GRAPH_CHUNK_BYTES: usize = 32 * 1024;
@@ -67,9 +67,9 @@ pub struct GraphicsRequest {
 
 /// Operations on graphs in the current Worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GraphicsOperation {
-    List,
+    List {},
     Get {
         name: String,
     },
@@ -92,7 +92,7 @@ pub enum GraphicsOperation {
 impl GraphicsOperation {
     pub(crate) fn handle(&self) -> Option<&NativeGraphHandle> {
         match self {
-            Self::List | Self::Get { .. } => None,
+            Self::List {} | Self::Get { .. } => None,
             Self::Inspect { handle }
             | Self::Edit { handle, .. }
             | Self::Serialize { handle }
@@ -198,6 +198,13 @@ pub enum EventKind {
         request_id: RequestId,
         sequence: usize,
         base64: String,
+    },
+    /// Terminates the binary data for this request before its final response.
+    GraphEnd {
+        request_id: RequestId,
+        next_sequence: usize,
+        size: usize,
+        sha256: [u8; 32],
     },
     /// All output for this task has been captured. A successful capture sends
     /// this event before its Execution response, even when it emitted no chunks.

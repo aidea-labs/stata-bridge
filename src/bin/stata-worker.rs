@@ -201,6 +201,10 @@ fn control(
                         continue;
                     }
                 };
+                if let Err(failure) = GraphStore::validate(&request.operation) {
+                    connection.respond(id, graph_error(failure));
+                    continue;
+                }
                 if !graphics_supported
                     || request.graphics_protocol_version != GRAPHICS_PROTOCOL_VERSION
                 {
@@ -269,9 +273,16 @@ fn graphics_result(
                     base64: STANDARD.encode(bytes),
                 });
             }
+            let sha256 = Sha256::digest(&bytes).into();
+            connection.event(EventKind::GraphEnd {
+                request_id,
+                next_sequence: bytes.len().div_ceil(GRAPH_CHUNK_BYTES),
+                size: bytes.len(),
+                sha256,
+            });
             GraphicsResult::Binary {
                 size: bytes.len(),
-                sha256: Sha256::digest(&bytes).into(),
+                sha256,
             }
         }
     };
@@ -371,7 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         move || control(&connection, input, execute, interrupt, streaming, graphics)
     })?;
 
-    let mut graphs = GraphStore::new(format!("{:032x}", u128::from_be_bytes(session_id)));
+    let mut graphs = GraphStore::new(session_id);
     for task in commands {
         let result = match task.operation {
             Operation::Execute {

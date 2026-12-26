@@ -156,7 +156,7 @@ display "long-task completed"
         &mut worker,
         20,
         RequestMethod::Graphics(serde_json::json!({
-            "graphics_protocol_version": 1, "operation": "list"
+            "graphics_protocol_version": 2, "operation": "list"
         })),
     );
     assert_error(result(&mut worker, 20), "worker_busy");

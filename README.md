@@ -138,21 +138,25 @@ An admitted Graphics operation continues draining after a caller timeout.
 Task interrupts apply to ordinary and streaming Stata commands. Shutdown
 drains the admitted Graphics operation under the existing worker deadline.
 
-Preview and edit can make the target the current Stata graph. The native
-`graph save` serializer also sets the saved graph's filename and clears its
-dirty flag in Stata. Live GPH includes plotted data and is distinct from
+Preview and edit can make the target the current Stata graph. Live GPH
+serialization saves and restores the original filename and dirty flag in
+Stata before reporting success or failure. A caller timeout leaves an
+admitted operation draining and running that restoration. Live GPH includes
+plotted data and is distinct from
 rendered previews. There is no fileless restore API or native PNG/JPEG output
 in this version. See the [native communication research](docs/native-graphics-communication.md).
 
 ### Graphics protocol
 
-The worker advertises optional `message.graphics_protocol_version: 1` on
-Ready. API clients check that field before sending a Graphics request. The
-global JSON Lines version and the Streaming protocol remain at version 1.
+The worker advertises optional `message.graphics_protocol_version: 2` on
+Ready. API clients check that field before sending a Graphics request. A
+missing or incompatible version disables Graphics on that connection,
+including Graphics v1 Workers. The global JSON Lines version and the
+Streaming protocol remain at version 1.
 
 ```jsonl
-{"version":1,"id":1,"method":"graphics","params":{"graphics_protocol_version":1,"operation":"list"}}
-{"version":1,"id":2,"method":"graphics","params":{"graphics_protocol_version":1,"operation":"get","name":"g1"}}
+{"version":1,"id":1,"method":"graphics","params":{"graphics_protocol_version":2,"operation":"list"}}
+{"version":1,"id":2,"method":"graphics","params":{"graphics_protocol_version":2,"operation":"get","name":"g1"}}
 ```
 
 The final response has type `graphics` (or `error`). The `data.operation`
@@ -160,16 +164,26 @@ discriminator is `list`, `handle`, `properties`, `edited` or `binary`.
 Send a returned handle back unchanged for `inspect`, `edit`, `serialize`
 or `render`. Render takes a `format` of `svg` or `pdf`. The `edit` field
 takes a tagged operation such as `{"type":"set_title","value":"New title"}`.
+Extra fields and malformed Graphics parameters return structured errors before
+any graph commands run.
 
-Binary replies stream `graph_chunk` events carrying `request_id`,
-zero-based `sequence` and `base64`. The final response reports decoded
-`size` and a 32-byte SHA-256 array. The Host enforces the request ID,
-sequence, decoded size and checksum before returning bytes. The decoded
-limit is 16 MiB with chunks up to 32 KiB. The Worker drains oversized
-native output without retaining it, then returns `graph_too_large`.
-Raw clients should drain the connection while a graphics transfer is
-active. Control replies can appear between frames. An interrupted pipe or
-lost Worker invalidates an incomplete result.
+A successful binary reply consists of one or more `graph_chunk` events,
+exactly one `graph_end` event and the final `graphics` response. Chunk events
+carry `request_id`, zero-based `sequence` and `base64`. The end event
+contains the request ID, `next_sequence` (the chunk count), decoded `size`
+and the 32-byte `sha256` array. The final response repeats size and digest.
+The Host validates the entire sequence before returning bytes. A premature
+response, duplicate ending or data after the end is a protocol error. An
+error response from Stata ends a failed transfer without data. The decoded
+limit is 16 MiB with chunks up to 32 KiB. The Worker drains oversized native
+output without retaining it, then returns `graph_too_large`.
+
+Raw clients should drain the connection during a transfer. Control replies
+can appear between frames. An interrupted pipe or lost Worker invalidates
+an incomplete result. Either peer closes the connection when receiving a
+JSON Lines frame larger than 64 MiB, excluding the newline. The reader
+rejects the frame at the limit without reading the remainder. The cap
+accommodates the full Streaming transcript, including JSON string escaping.
 
 ## License
 

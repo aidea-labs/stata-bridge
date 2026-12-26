@@ -231,6 +231,26 @@ fn ready_capability_round_trips_and_legacy_readers_accept_it() {
             if (*streaming, *streaming_protocol_version) == (capability, protocol_version)
         ));
         assert_eq!(serde_json::to_value(message).unwrap(), raw);
+
+        if protocol_version == Some(STREAMING_PROTOCOL_VERSION) {
+            let mut graphics_ready = raw;
+            graphics_ready["message"]["graphics_protocol_version"] =
+                json!(GRAPHICS_PROTOCOL_VERSION);
+            let legacy: LegacyReady =
+                serde_json::from_value(graphics_ready["message"].clone()).unwrap();
+            assert_eq!(legacy.version, PROTOCOL_VERSION);
+            assert!(matches!(legacy.event, LegacyEvent::Ready { pid: 12345 }));
+
+            let message: WorkerMessage = serde_json::from_value(graphics_ready.clone()).unwrap();
+            assert!(matches!(
+                &message,
+                WorkerMessage::Event(Event {
+                    graphics_protocol_version: Some(GRAPHICS_PROTOCOL_VERSION),
+                    ..
+                })
+            ));
+            assert_eq!(serde_json::to_value(message).unwrap(), graphics_ready);
+        }
     }
 
     for line in lines {

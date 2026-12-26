@@ -131,6 +131,7 @@ enum ActiveOperation {
         kind: GraphReplyKind,
         bytes: Vec<u8>,
         next_sequence: usize,
+        end: Option<(usize, [u8; 32])>,
     },
 }
 
@@ -382,7 +383,7 @@ impl StataSession {
     /// List the current in-memory graphs and obtain handles for them.
     pub fn list_graphs(&mut self) -> Result<Vec<NativeGraphHandle>, StataError> {
         let (GraphicsResult::List { graphs }, _) =
-            self.graph_request(GraphicsOperation::List, GraphReplyKind::List)?
+            self.graph_request(GraphicsOperation::List {}, GraphReplyKind::List)?
         else {
             unreachable!("graph reply was checked by the reader")
         };
@@ -509,6 +510,7 @@ impl StataSession {
                     kind,
                     bytes: Vec::new(),
                     next_sequence: 0,
+                    end: None,
                 },
             });
         }
@@ -914,13 +916,15 @@ impl Shared {
                                 kind: GraphReplyKind::Binary,
                                 bytes,
                                 next_sequence,
+                                end,
                                 ..
                             },
                     }) = state.active.as_mut()
                     else {
                         return Err(invalid_reply(request_id, "graphics chunk"));
                     };
-                    if *id != request_id
+                    if end.is_some()
+                        || *id != request_id
                         || sequence != *next_sequence
                         || base64.len() > GRAPH_CHUNK_BYTES.div_ceil(3) * 4
                     {
@@ -938,6 +942,37 @@ impl Shared {
                     }
                     bytes.extend_from_slice(&chunk);
                     *next_sequence += 1;
+                }
+                EventKind::GraphEnd {
+                    request_id,
+                    next_sequence,
+                    size,
+                    sha256,
+                } => {
+                    let Some(ActiveTask {
+                        id,
+                        operation:
+                            ActiveOperation::Graph {
+                                kind: GraphReplyKind::Binary,
+                                bytes,
+                                next_sequence: received,
+                                end,
+                                ..
+                            },
+                    }) = state.active.as_mut()
+                    else {
+                        return Err(invalid_reply(request_id, "graphics end"));
+                    };
+                    if *id != request_id
+                        || end.is_some()
+                        || *received != next_sequence
+                        || size == 0
+                        || size != bytes.len()
+                        || sha256 != <[u8; 32]>::from(Sha256::digest(&*bytes))
+                    {
+                        return Err(invalid_reply(request_id, "graphics end"));
+                    }
+                    *end = Some((size, sha256));
                 }
                 EventKind::Ready { .. } => {
                     return Err(StataError::Protocol("duplicate Ready event".into()));
@@ -987,20 +1022,24 @@ impl Shared {
                             let _ = result.set(execution);
                         }
                         ActiveOperation::Graph {
-                            reply, kind, bytes, ..
+                            reply,
+                            kind,
+                            bytes,
+                            end,
+                            ..
                         } => {
                             let graph_result = match response.result {
                                 ResponseResult::Graphics(result) if kind.accepts(&result) => {
                                     if let GraphicsResult::Binary { size, sha256 } = &result
-                                        && (*size == 0
-                                            || *size != bytes.len()
-                                            || *sha256 != <[u8; 32]>::from(Sha256::digest(&*bytes)))
+                                        && *end != Some((*size, *sha256))
                                     {
                                         return Err(invalid_reply(id, "graphics payload"));
                                     }
                                     Ok((result, Arc::new(std::mem::take(bytes))))
                                 }
-                                ResponseResult::Error { code, message } => {
+                                ResponseResult::Error { code, message }
+                                    if bytes.is_empty() && end.is_none() =>
+                                {
                                     Err(StataError::WorkerRejected { code, message })
                                 }
                                 _ => return Err(invalid_reply(id, "graphics")),
@@ -1026,7 +1065,10 @@ impl Shared {
                         }
                     };
                     let _ = control.reply.set(result);
-                } else if id == 0 || id >= state.next_id {
+                } else if id == 0
+                    || id >= state.next_id
+                    || matches!(response.result, ResponseResult::Graphics(_))
+                {
                     return Err(StataError::Protocol(format!(
                         "reply for unknown request {id}"
                     )));

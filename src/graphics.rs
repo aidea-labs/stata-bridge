@@ -20,6 +20,7 @@ const MAX_METADATA_BYTES: usize = 256 * 1024;
 /// invalidates every previous handle, since arbitrary Stata code can replace
 /// an object without changing its name. Reacquire handles after execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeGraphHandle {
     session_id: String,
     generation: u64,
@@ -113,7 +114,12 @@ impl MarkerColor {
 
 /// A typed edit on the existing graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum GraphEdit {
     /// Replace the title with a single line of plain text.
     SetTitle(String),
@@ -143,9 +149,9 @@ pub struct GraphStore {
 }
 
 impl GraphStore {
-    pub fn new(session_id: String) -> Self {
+    pub fn new(session_id: [u8; 16]) -> Self {
         Self {
-            session_id,
+            session_id: format!("{:032x}", u128::from_be_bytes(session_id)),
             generation: 0,
         }
     }
@@ -157,6 +163,44 @@ impl GraphStore {
             .expect("graph generation exhausted");
     }
 
+    /// Reject invalid values before entering Stata or admitting a task.
+    pub fn validate(operation: &crate::protocol::GraphicsOperation) -> Result<(), GraphFailure> {
+        use crate::protocol::GraphicsOperation as Op;
+        let name = match operation {
+            Op::Get { name } => Some(name.as_str()),
+            _ => operation.handle().map(NativeGraphHandle::name),
+        };
+        if name.is_some_and(|name| !valid_name(name))
+            || operation.handle().is_some_and(|handle| {
+                handle.session_id.len() != 32
+                    || !handle
+                        .session_id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit())
+            })
+        {
+            return Err(GraphFailure::new(
+                "invalid_graphics_params",
+                "Invalid graph name or handle",
+            ));
+        }
+        if let Op::Edit {
+            edit: GraphEdit::SetTitle(title),
+            ..
+        } = operation
+            && (title.len() > 512
+                || title
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '"' | '`' | '$' | '\\' | '{' | '}')))
+        {
+            return Err(GraphFailure::new(
+                "invalid_graphics_params",
+                "Title must be a single line of plain text (up to 512 UTF-8 bytes)",
+            ));
+        }
+        Ok(())
+    }
+
     /// # Safety
     /// Invoke only on the runtime's owning thread.
     pub unsafe fn run(
@@ -165,6 +209,8 @@ impl GraphStore {
         operation: crate::protocol::GraphicsOperation,
     ) -> Result<crate::protocol::GraphicsOutput, GraphFailure> {
         use crate::protocol::{GraphicsOperation as Op, GraphicsOutput as Out};
+
+        Self::validate(&operation)?;
 
         let hold = format!("__sb_returns_{}", std::process::id());
         run(
@@ -184,7 +230,7 @@ impl GraphStore {
             run(runtime, "quietly graph dir, memory", "graph_list_failed")?;
             let names = macro_bytes(runtime, "st_global(\"r(list)\")")?;
             let names: Vec<_> = names.split_whitespace().collect();
-            if matches!(operation, Op::List) {
+            if matches!(operation, Op::List {}) {
                 return Ok(Out::List {
                     graphs: names.into_iter().map(|name| self.handle(name)).collect(),
                 });
@@ -193,12 +239,6 @@ impl GraphStore {
                 Op::Get { name } => name,
                 _ => operation.handle().expect("operation has a graph").name(),
             };
-            if !valid_name(name) {
-                return Err(GraphFailure::new(
-                    "invalid_graph_name",
-                    "Expected a Stata graph name",
-                ));
-            }
             if !names.contains(&name) {
                 return Err(GraphFailure::new(
                     if operation.handle().is_some() {
@@ -239,20 +279,7 @@ impl GraphStore {
                 }
                 Op::Edit { ref edit, .. } => {
                     let edit = match edit {
-                        GraphEdit::SetTitle(title) => {
-                            if title.len() > 512
-                                || title.chars().any(|ch| {
-                                    ch.is_control()
-                                        || matches!(ch, '"' | '`' | '$' | '\\' | '{' | '}')
-                                })
-                            {
-                                return Err(GraphFailure::new(
-                                    "invalid_graph_edit",
-                                    "Title must be a single line of plain text (up to 512 UTF-8 bytes)",
-                                ));
-                            }
-                            format!(".title.text = {{\"{title}\"}}")
-                        }
+                        GraphEdit::SetTitle(title) => format!(".title.text = {{\"{title}\"}}"),
                         GraphEdit::SetFirstPlotMarkerColor(color) => format!(
                             ".plotregion1.plot1.style.editstyle marker(fillcolor({})) editcopy",
                             color.name()
@@ -271,13 +298,8 @@ impl GraphStore {
                     Ok(Out::Edited)
                 }
                 Op::Serialize { .. } => {
-                    let bytes = capture(MAX_GRAPH_BYTES, |path| {
-                        run(
-                            runtime,
-                            &format!("quietly graph save {name} \"{path}\", replace"),
-                            "graph_serialize_failed",
-                        )
-                    })?;
+                    let snapshot = format!("__sb_save_{}", &self.session_id[..16]);
+                    let bytes = serialize_live_graph(runtime, name, &snapshot)?;
                     if !bytes.starts_with(b"StataFileTM:00001:01000:LiveGPH:") {
                         return Err(GraphFailure::new(
                             "invalid_graph_data",
@@ -320,7 +342,7 @@ impl GraphStore {
                     }
                     Ok(Out::Bytes(bytes))
                 }
-                Op::List => unreachable!(),
+                Op::List {} => unreachable!(),
             }
         })();
         run(
@@ -338,6 +360,49 @@ impl GraphStore {
             session_id: self.session_id.clone(),
         }
     }
+}
+
+fn serialize_live_graph(
+    runtime: &mut StataRuntime,
+    name: &str,
+    snapshot: &str,
+) -> Result<Vec<u8>, GraphFailure> {
+    let code = "graph_state_error";
+    run(runtime, &format!(".{snapshot} = .null.new"), code)?;
+    let result = (|| {
+        // Assign between native class fields. The caller's filename is never
+        // interpolated into an executable Stata command.
+        for command in [
+            format!(".{snapshot}.Declare string filename"),
+            format!(".{snapshot}.Declare double dirty"),
+            format!(".{snapshot}.filename = .{name}.filename"),
+            format!(".{snapshot}.dirty = .{name}.dirty"),
+        ] {
+            run(runtime, &command, code)?;
+        }
+
+        let data = capture(MAX_GRAPH_BYTES, |path| {
+            run(
+                runtime,
+                &format!("quietly graph save {name} \"{path}\", replace"),
+                "graph_serialize_failed",
+            )
+        });
+        // A failed or oversized save can still have executed the native
+        // command. Finish restoration before publishing any terminal result.
+        let filename = run(
+            runtime,
+            &format!(".{name}.filename = .{snapshot}.filename"),
+            code,
+        );
+        let dirty = run(runtime, &format!(".{name}.dirty = .{snapshot}.dirty"), code);
+        let notify = run(runtime, "_gedi dirtychanged", code);
+        filename.and(dirty).and(notify)?;
+        data
+    })();
+    let cleanup = run(runtime, &format!("classutil drop {snapshot}"), code);
+    cleanup?;
+    result
 }
 
 fn valid_name(name: &str) -> bool {
