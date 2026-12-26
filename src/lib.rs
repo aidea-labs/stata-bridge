@@ -25,6 +25,7 @@ pub mod graphics;
 
 pub use error::StataError;
 pub use graphics::{GraphArtifact, GraphExportOptions, GraphFormat, GraphInfo};
+pub use protocol::OutputChunk;
 pub use runtime::StataResult;
-pub use session::{StataSession, StataSessionConfig, StataTask};
+pub use session::{StataOutput, StataSession, StataSessionConfig, StataTask};
 pub use worker::StataWorkerConfig;
