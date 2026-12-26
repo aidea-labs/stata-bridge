@@ -88,6 +88,7 @@ fn serialize_ready_event() {
     let message = WorkerMessage::Event(Event {
         version: PROTOCOL_VERSION,
         streaming: None,
+        streaming_protocol_version: None,
         event: EventKind::Ready { pid: 12345 },
     });
 
@@ -130,20 +131,38 @@ fn reject_invalid_json() {
 
 #[test]
 fn streams_output_without_changing_protocol_version() {
-    let request: Request = serde_json::from_value(json!({
+    let mut legacy = json!({
         "version": 1,
         "id": 9,
         "method": "execute_streaming",
         "params": {"task_id": 7, "command": "do job.do"}
-    }))
-    .unwrap();
+    });
+    let request: Request = serde_json::from_value(legacy.clone()).unwrap();
     assert!(matches!(
         request.method,
-        RequestMethod::ExecuteStreaming { task_id: 7, .. }
+        RequestMethod::ExecuteStreaming {
+            task_id: 7,
+            streaming_protocol_version: None,
+            ..
+        }
     ));
+    assert_eq!(serde_json::to_value(request).unwrap(), legacy);
+
+    legacy["params"]["streaming_protocol_version"] = json!(STREAMING_PROTOCOL_VERSION);
+    let request: Request = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(
+        request.method,
+        RequestMethod::ExecuteStreaming {
+            task_id: 7,
+            streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(request).unwrap(), legacy);
     let event = WorkerMessage::Event(Event {
         version: PROTOCOL_VERSION,
         streaming: None,
+        streaming_protocol_version: None,
         event: EventKind::OutputChunk(OutputChunk {
             task_id: 7,
             sequence: 12,
@@ -180,7 +199,12 @@ fn ready_capability_round_trips_and_legacy_readers_accept_it() {
     }
 
     let mut lines = include_str!("fixtures/streaming-v1.jsonl").lines();
-    for capability in [None, Some(false), Some(true)] {
+    for (capability, protocol_version) in [
+        (None, None),
+        (Some(false), None),
+        (Some(true), None),
+        (Some(true), Some(STREAMING_PROTOCOL_VERSION)),
+    ] {
         let raw: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         let legacy: LegacyReady = serde_json::from_value(raw["message"].clone()).unwrap();
         assert_eq!(legacy.version, 1);
@@ -189,8 +213,8 @@ fn ready_capability_round_trips_and_legacy_readers_accept_it() {
         let message: WorkerMessage = serde_json::from_value(raw.clone()).unwrap();
         assert!(matches!(
             &message,
-            WorkerMessage::Event(Event { streaming, event: EventKind::Ready { pid: 12345 }, .. })
-            if *streaming == capability
+            WorkerMessage::Event(Event { streaming, streaming_protocol_version, event: EventKind::Ready { pid: 12345 }, .. })
+            if (*streaming, *streaming_protocol_version) == (capability, protocol_version)
         ));
         assert_eq!(serde_json::to_value(message).unwrap(), raw);
     }

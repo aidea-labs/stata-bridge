@@ -41,6 +41,7 @@ impl Connection {
             WorkerMessage::Event(Event {
                 version: PROTOCOL_VERSION,
                 streaming: None,
+                streaming_protocol_version: None,
                 event,
             }),
             false,
@@ -90,6 +91,7 @@ fn control(
     input: File,
     execute: mpsc::SyncSender<Task>,
     interrupt: Result<StataInterruptHandle, String>,
+    streaming_supported: bool,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(input);
     while let Some(request) = read_message::<_, Request>(&mut reader)? {
@@ -103,14 +105,44 @@ fn control(
             continue;
         }
 
+        let streaming = match &request.method {
+            RequestMethod::ExecuteStreaming {
+                streaming_protocol_version,
+                ..
+            } => {
+                if *streaming_protocol_version != Some(STREAMING_PROTOCOL_VERSION) {
+                    let message = match streaming_protocol_version {
+                        Some(version) => format!(
+                            "Requested streaming protocol version {version}; required version is {STREAMING_PROTOCOL_VERSION}"
+                        ),
+                        None => format!(
+                            "Streaming request must select streaming protocol version {STREAMING_PROTOCOL_VERSION}"
+                        ),
+                    };
+                    connection.respond(id, error("unsupported_streaming_protocol", message));
+                    continue;
+                }
+                if !streaming_supported {
+                    connection.respond(id, error(
+                        "streaming_not_supported",
+                        "Streaming requires the verified macOS ARM64 StataNow MP 19.5.015 library",
+                    ));
+                    continue;
+                }
+                true
+            }
+            _ => false,
+        };
+
         // Keep task validation, the break request, and its response ordered
         // with respect to completion and admission of the next task.
         // Enqueue replies without waiting for the output pipe.
         let mut tasks = connection.tasks.lock().unwrap();
-        let streaming = matches!(request.method, RequestMethod::ExecuteStreaming { .. });
         let result = match request.method {
             RequestMethod::Execute { task_id, command }
-            | RequestMethod::ExecuteStreaming { task_id, command } => {
+            | RequestMethod::ExecuteStreaming {
+                task_id, command, ..
+            } => {
                 if tasks.active.is_some() {
                     error("worker_busy", "A task is already running")
                 } else if !tasks.used.insert(task_id) {
@@ -208,6 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         WorkerMessage::Event(Event {
             version: PROTOCOL_VERSION,
             streaming: Some(streaming),
+            streaming_protocol_version: streaming.then_some(STREAMING_PROTOCOL_VERSION),
             event: EventKind::Ready {
                 pid: std::process::id(),
             },
@@ -240,7 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (execute, commands) = mpsc::sync_channel(1);
     let control_thread = thread::Builder::new().name("stata-control".into()).spawn({
         let connection = Arc::clone(&connection);
-        move || control(&connection, input, execute, interrupt)
+        move || control(&connection, input, execute, interrupt, streaming)
     })?;
 
     for task in commands {
@@ -248,55 +281,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             connection.event(EventKind::TaskStarted { task_id: task.id });
             Ok(())
         };
-        let result = if task.streaming && !streaming {
-            error(
-                "streaming_not_supported",
-                "Streaming requires the verified macOS ARM64 StataNow MP 19.5.015 library",
-            )
-        } else {
-            let mut sequence = 0;
-            let result = unsafe {
-                if task.streaming {
-                    runtime.execute_streaming(&task.command, on_start, |output| {
-                        connection.event(EventKind::OutputChunk(OutputChunk {
-                            task_id: task.id,
-                            sequence,
-                            output: output.to_owned(),
-                        }));
-                        sequence += 1;
-                        Ok(())
-                    })
-                } else {
-                    runtime.execute_with_start(&task.command, on_start)
-                }
-            };
-            match result {
-                Ok(result) => {
-                    // Streaming returns only after the reader has drained the
-                    // native tail and joined. Capture errors send no terminator.
-                    if task.streaming {
-                        connection.event(EventKind::OutputEnd {
-                            task_id: task.id,
-                            next_sequence: sequence,
-                        });
-                    }
-                    ResponseResult::Execution {
+        let mut sequence = 0;
+        let result = unsafe {
+            if task.streaming {
+                runtime.execute_streaming(&task.command, on_start, |output| {
+                    connection.event(EventKind::OutputChunk(OutputChunk {
                         task_id: task.id,
-                        return_code: result.return_code,
-                        output: result.output,
-                    }
+                        sequence,
+                        output: output.to_owned(),
+                    }));
+                    sequence += 1;
+                    Ok(())
+                })
+            } else {
+                runtime.execute_with_start(&task.command, on_start)
+            }
+        };
+        let result = match result {
+            Ok(result) => {
+                // Streaming returns only after the reader has drained the
+                // native tail and joined. Capture errors send no terminator.
+                if task.streaming {
+                    connection.event(EventKind::OutputEnd {
+                        task_id: task.id,
+                        next_sequence: sequence,
+                    });
                 }
-                Err(cause) => {
-                    let code = if cause
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|error| error.kind() == io::ErrorKind::FileTooLarge)
-                    {
-                        "output_limit"
-                    } else {
-                        "execution_error"
-                    };
-                    error(code, cause.to_string())
+                ResponseResult::Execution {
+                    task_id: task.id,
+                    return_code: result.return_code,
+                    output: result.output,
                 }
+            }
+            Err(cause) => {
+                let code = if cause
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::FileTooLarge)
+                {
+                    "output_limit"
+                } else {
+                    "execution_error"
+                };
+                error(code, cause.to_string())
             }
         };
 

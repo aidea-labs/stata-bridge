@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::error::StataError;
 use crate::protocol::{
     EventKind, MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk, PROTOCOL_VERSION,
-    Request, RequestId, RequestMethod, ResponseResult, TaskId, WorkerMessage,
+    Request, RequestId, RequestMethod, ResponseResult, STREAMING_PROTOCOL_VERSION, TaskId,
+    WorkerMessage,
 };
 use crate::runtime::StataResult;
 use crate::worker::{StataWorker, StataWorkerConfig, StataWorkerReceiver, StataWorkerSender};
@@ -63,7 +64,7 @@ pub struct StataSession {
     shared: Arc<Shared>,
     config: StataSessionConfig,
     last_task: Option<StataTask>,
-    streaming: bool,
+    streaming_protocol_version: Option<u32>,
 }
 
 /// A handle to one submitted Stata command.
@@ -165,15 +166,15 @@ impl StataSession {
                 .into(),
             ));
         }
-        worker
-            .wait_ready(config.initialization_timeout)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidData | io::ErrorKind::TimedOut => {
-                    StataError::transport(error, "waiting for Stata initialization")
-                }
-                _ => StataError::Initialization(error.into()),
-            })?;
-        let streaming = worker.supports_streaming();
+        let ready =
+            worker
+                .wait_ready(config.initialization_timeout)
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::InvalidData | io::ErrorKind::TimedOut => {
+                        StataError::transport(error, "waiting for Stata initialization")
+                    }
+                    _ => StataError::Initialization(error.into()),
+                })?;
         let (sender, receiver) = worker
             .take_io()
             .map_err(|error| StataError::Initialization(error.into()))?;
@@ -200,7 +201,7 @@ impl StataSession {
             shared,
             config,
             last_task: None,
-            streaming,
+            streaming_protocol_version: ready.streaming_protocol_version,
         })
     }
 
@@ -236,15 +237,15 @@ impl StataSession {
         self.submit(command.into(), None)
     }
 
-    /// Whether the worker and its installed Stata build support live output.
+    /// Whether the worker advertised the streaming protocol supported by this session.
     pub fn supports_streaming(&self) -> bool {
-        self.streaming
+        self.streaming_protocol_version == Some(STREAMING_PROTOCOL_VERSION)
     }
 
     /// Submit a command and return both its task handle and its live output.
     ///
     /// Returns an error before sending the command if the worker did not
-    /// advertise streaming support.
+    /// advertise a compatible streaming protocol version.
     pub fn execute_streaming(
         &mut self,
         command: impl Into<String>,
@@ -282,10 +283,18 @@ impl StataSession {
         if state.active.is_some() {
             return Err(StataError::Busy);
         }
-        if output.is_some() && !self.streaming {
+        if output.is_some() && !self.supports_streaming() {
+            let message = match self.streaming_protocol_version {
+                Some(version) => format!(
+                    "Worker advertises streaming protocol version {version}; required version is {STREAMING_PROTOCOL_VERSION}"
+                ),
+                None => format!(
+                    "Worker did not advertise a streaming protocol version; required version is {STREAMING_PROTOCOL_VERSION}"
+                ),
+            };
             return Err(StataError::WorkerRejected {
-                code: "streaming_not_supported".into(),
-                message: "The worker did not advertise streaming support".into(),
+                code: "unsupported_streaming_protocol".into(),
+                message,
             });
         }
         let id = state.allocate_id()?;
@@ -299,6 +308,7 @@ impl StataSession {
             RequestMethod::ExecuteStreaming {
                 task_id: id,
                 command,
+                streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
             }
         } else {
             RequestMethod::Execute {

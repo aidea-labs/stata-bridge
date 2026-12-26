@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 /// Current IPC protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Version of the negotiated streaming protocol with an explicit OutputEnd.
+pub const STREAMING_PROTOCOL_VERSION: u32 = 1;
+
 /// Unique identifier of a request within a worker connection.
 pub type RequestId = u64;
 
@@ -32,6 +35,10 @@ pub enum RequestMethod {
     ExecuteStreaming {
         task_id: TaskId,
         command: String,
+        /// Required for execution. Missing versions are decoded so the worker
+        /// can reject legacy streaming requests without closing the connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        streaming_protocol_version: Option<u32>,
     },
     Interrupt {
         task_id: TaskId,
@@ -78,9 +85,15 @@ pub enum ResponseResult {
 pub struct Event {
     pub version: u32,
 
-    /// Streaming capability advertised on Ready. Older workers omit it.
+    /// Legacy indication of native streaming capability. This does not select
+    /// a streaming protocol version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streaming: Option<bool>,
+
+    /// Streaming protocol offered on Ready. A missing version is incompatible
+    /// with negotiated streaming, even if the legacy flag is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_protocol_version: Option<u32>,
 
     #[serde(flatten)]
     pub event: EventKind,

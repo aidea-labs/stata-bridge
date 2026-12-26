@@ -214,14 +214,14 @@ impl StataWorker {
         Ok(())
     }
 
-    /// Whether the worker advertised streaming in its Ready event.
+    /// Whether the worker advertised a compatible streaming protocol in Ready.
     ///
     /// Call [Self::wait_ready] first.
     pub fn supports_streaming(&self) -> bool {
         self.ready
             .as_ref()
-            .and_then(|event| event.streaming)
-            .unwrap_or(false)
+            .and_then(|event| event.streaming_protocol_version)
+            == Some(crate::protocol::STREAMING_PROTOCOL_VERSION)
     }
 
     pub(crate) fn can_attach_session(&self) -> bool {

@@ -476,6 +476,7 @@ fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
             &mut worker,
             1,
             RequestMethod::ExecuteStreaming {
+                streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
                 task_id: 7,
                 command: "do backlog.do".into(),
             },
@@ -611,6 +612,7 @@ fn native_stream_terminates_after_the_final_drain_even_when_empty() {
             &mut worker,
             id,
             RequestMethod::ExecuteStreaming {
+                streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
                 task_id: id,
                 command: command.into(),
             },
@@ -706,6 +708,7 @@ fn task_started_precedes_interrupt_ack_when_previous_response_blocks_the_pipe() 
         &mut worker,
         2,
         RequestMethod::ExecuteStreaming {
+            streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
             task_id: 12,
             command: "do second.do".into(),
         },
@@ -814,4 +817,73 @@ fn task_started_precedes_interrupt_ack_when_previous_response_blocks_the_pipe() 
     start_task(&mut worker, 4, 13, "display 1+1");
     assert_display(&mut worker, 4, 13);
     shutdown(&mut worker, 5);
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn incompatible_streaming_requests_do_not_enter_stata_or_consume_the_task_id() {
+    struct TestDirectory(std::path::PathBuf);
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let directory = TestDirectory(env::temp_dir().join(format!(
+        "stata-bridge-streaming-negotiation-{}",
+        std::process::id()
+    )));
+    fs::create_dir(&directory.0).unwrap();
+    fs::write(
+        directory.0.join("side_effects.do"),
+        r#"replace sentinel = 99
+file open marker using "should-not-exist", write text
+file write marker "unexpected"
+file close marker
+"#,
+    )
+    .unwrap();
+
+    let mut worker = start(&directory.0);
+    let ready = worker.wait_ready(TIMEOUT).unwrap();
+    assert_eq!(
+        ready.streaming_protocol_version,
+        Some(STREAMING_PROTOCOL_VERSION)
+    );
+
+    for (id, command) in [(1, "set obs 1"), (2, "generate sentinel = 17")] {
+        start_task(&mut worker, id, id, command);
+        assert!(matches!(
+            result(&mut worker, id),
+            ResponseResult::Execution { return_code: 0, .. }
+        ));
+    }
+    for (id, version) in [(3, None), (4, Some(STREAMING_PROTOCOL_VERSION + 1))] {
+        send(
+            &mut worker,
+            id,
+            RequestMethod::ExecuteStreaming {
+                task_id: 3,
+                command: "do side_effects.do".into(),
+                streaming_protocol_version: version,
+            },
+        );
+        // Read the next wire frame directly to rule out a preceding start.
+        assert!(matches!(
+            worker.receive_message(TIMEOUT).unwrap(),
+            Some(WorkerMessage::Response(Response {
+                id: reply_id,
+                result: ResponseResult::Error { code, .. },
+                ..
+            })) if reply_id == id && code == "unsupported_streaming_protocol"
+        ));
+        assert!(!directory.0.join("should-not-exist").exists());
+    }
+    start_task(&mut worker, 5, 3, "assert _N == 1 & sentinel == 17");
+    assert!(matches!(
+        result(&mut worker, 5),
+        ResponseResult::Execution { return_code: 0, .. }
+    ));
+    assert!(!directory.0.join("should-not-exist").exists());
+    shutdown(&mut worker, 6);
 }

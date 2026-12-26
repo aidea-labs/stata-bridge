@@ -32,11 +32,20 @@ execution, use `StataSession::execute`.
 
 ### Worker protocol
 
-The version-1 Ready event has an optional `message.streaming` boolean. Missing
-or false means the host must continue using ordinary `execute` requests. Rust
-hosts can query `supports_streaming()` on the worker after Ready or on the
-session. A request with method `execute_streaming` has the same parameters as
-`execute`. It opts into `output_chunk` events with `task_id`, zero-based
+The JSON Lines protocol stays at version 1. On Ready, the worker advertises
+`message.streaming_protocol_version: 1` when the verified runtime supports
+the streaming protocol with `output_end`. A missing or different version
+prevents the host from sending a streaming command. The legacy
+`message.streaming` flag still indicates native streaming capability. It
+does not select a protocol.
+
+An `execute_streaming` request must select the same version in
+`params.streaming_protocol_version`, along with `task_id` and `command`.
+A missing or incompatible version returns `unsupported_streaming_protocol`
+before the worker admits the task. Both ends continue to support ordinary
+`execute` on that connection. There is no unversioned streaming mode.
+
+A compatible request receives `output_chunk` events with `task_id`, zero-based
 `sequence`, and `output`. The per-task order is `task_started`, zero or more
 `output_chunk` events, then `output_end` and the final `execution` response.
 `output_end` carries the task ID and next expected sequence, including zero for

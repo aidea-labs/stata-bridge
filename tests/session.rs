@@ -11,7 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery};
-use stata_bridge::protocol::{PROTOCOL_VERSION, Request, RequestMethod};
+use stata_bridge::protocol::{
+    PROTOCOL_VERSION, Request, RequestMethod, STREAMING_PROTOCOL_VERSION,
+};
 use stata_bridge::worker::StataWorker;
 use stata_bridge::{StataError, StataResult, StataSession, StataSessionConfig, StataWorkerConfig};
 
@@ -719,28 +721,34 @@ fn streaming_wakes_both_handles_when_the_worker_is_killed() {
 }
 
 #[test]
-fn older_worker_can_execute_after_streaming_is_rejected() {
-    let worker = fixture(
-        Some(PROTOCOL_VERSION),
-        r#"
+fn incompatible_worker_receives_only_the_followup_sync_command() {
+    for fields in [
+        "",
+        r#","streaming":true"#,
+        r#","streaming":true,"streaming_protocol_version":99"#,
+    ] {
+        let body = format!(
+            r#"
+printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"ready","data":{{"pid":'"$$"'}}{fields}}}}}'
 IFS= read -r request
 case "$request" in
-    *'"method":"execute"'*) ;;
+    *'"method":"execute"'*'"command":"safe-sync"'*) ;;
     *) exit 17 ;;
 esac
-printf '%s\n' '{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":1,"return_code":0,"output":"legacy"}}}'
+printf '%s\n' '{{"kind":"response","message":{{"version":1,"id":1,"type":"execution","data":{{"task_id":1,"return_code":0,"output":"legacy"}}}}}}'
 IFS= read -r shutdown
-printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"shutdown_accepted"}}'
-"#,
-    );
-    let mut session = StataSession::with_config(worker, config()).unwrap();
-    assert!(!session.supports_streaming());
-    assert!(matches!(
-        session.execute_streaming("display 1"),
-        Err(StataError::WorkerRejected { code, .. }) if code == "streaming_not_supported"
-    ));
-    assert_eq!(successful(session.execute("display 1").unwrap()), "legacy");
-    session.shutdown().unwrap();
+printf '%s\n' '{{"kind":"response","message":{{"version":1,"id":2,"type":"shutdown_accepted"}}}}'
+"#
+        );
+        let mut session = StataSession::with_config(fixture(None, &body), config()).unwrap();
+        assert!(!session.supports_streaming());
+        assert!(matches!(
+            session.execute_streaming("must-not-run"),
+            Err(StataError::WorkerRejected { code, .. }) if code == "unsupported_streaming_protocol"
+        ));
+        assert_eq!(successful(session.execute("safe-sync").unwrap()), "legacy");
+        session.shutdown().unwrap();
+    }
 }
 
 #[test]
@@ -812,6 +820,7 @@ fn stalled_ipc_reader_does_not_block_a_live_interrupt_or_leave_a_worker_running(
                     version: PROTOCOL_VERSION,
                     id: task_id,
                     method: RequestMethod::ExecuteStreaming {
+                        streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
                         task_id,
                         command: "do stall.do".into(),
                     },
@@ -900,7 +909,7 @@ fn streaming_rejects_mismatched_tasks_sequences_lengths_and_contents() {
     ] {
         let body = format!(
             r#"
-printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"ready","data":{{"pid":'"$$"'}},"streaming":true}}}}'
+printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"ready","data":{{"pid":'"$$"'}},"streaming":true,"streaming_protocol_version":1}}}}'
 IFS= read -r execute
 printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"task_started","data":{{"task_id":1}}}}}}'
 printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"output_chunk","data":{{"task_id":{task_id},"sequence":{sequence},"output":"alpha"}}}}}}'
@@ -1003,12 +1012,13 @@ fn streaming_identifies_the_loaded_library_instead_of_its_version_or_path() {
     let ready = worker.wait_ready(LIMIT).unwrap();
     assert!(matches!(ready.event, EventKind::Ready { .. }));
     assert_eq!(ready.streaming, Some(false));
+    assert_eq!(ready.streaming_protocol_version, None);
     assert!(!worker.supports_streaming());
     let mut session = StataSession::with_config(worker, config()).unwrap();
     assert!(!session.supports_streaming());
     assert!(matches!(
         session.execute_streaming("display 1"),
-        Err(StataError::WorkerRejected { code, .. }) if code == "streaming_not_supported"
+        Err(StataError::WorkerRejected { code, .. }) if code == "unsupported_streaming_protocol"
     ));
     assert_eq!(
         successful(session.execute("display 1").unwrap()),
@@ -1024,6 +1034,7 @@ fn streaming_identifies_the_loaded_library_instead_of_its_version_or_path() {
             version: PROTOCOL_VERSION,
             id: 1,
             method: RequestMethod::ExecuteStreaming {
+                streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
                 task_id: 1,
                 command: "display 1".into(),
             },
@@ -1049,8 +1060,12 @@ const FINAL_EMPTY: &str = r#"{"kind":"response","message":{"version":1,"id":1,"t
 fn streaming_fixture(frames: &[&str], after: &str) -> StataSession {
     let mut script = String::from(
         r#"
-printf '%s\n' '{"kind":"event","message":{"version":1,"event":"ready","data":{"pid":'"$$"'},"streaming":true}}'
+printf '%s\n' '{"kind":"event","message":{"version":1,"event":"ready","data":{"pid":'"$$"'},"streaming":true,"streaming_protocol_version":1}}'
 IFS= read -r execute || exit 17
+case "$execute" in
+    *'"method":"execute_streaming"'*'"streaming_protocol_version":1'*) ;;
+    *) exit 18 ;;
+esac
 "#,
     );
     for frame in frames {
