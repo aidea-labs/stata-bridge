@@ -904,6 +904,7 @@ printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"ready","data":{
 IFS= read -r execute
 printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"task_started","data":{{"task_id":1}}}}}}'
 printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"output_chunk","data":{{"task_id":{task_id},"sequence":{sequence},"output":"alpha"}}}}}}'
+printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"output_end","data":{{"task_id":1,"next_sequence":1}}}}}}'
 printf '%s\n' '{{"kind":"response","message":{{"version":1,"id":1,"type":"execution","data":{{"task_id":1,"return_code":0,"output":"{final_output}"}}}}}}'
 "#
         );
@@ -1033,5 +1034,110 @@ fn streaming_identifies_the_loaded_library_instead_of_its_version_or_path() {
     assert!(matches!(
         raw.receive_response(1, LIMIT).unwrap().result,
         ResponseResult::Error { code, .. } if code == "streaming_not_supported"
+    ));
+}
+
+const STARTED: &str =
+    r#"{"kind":"event","message":{"version":1,"event":"task_started","data":{"task_id":1}}}"#;
+const ALPHA: &str = r#"{"kind":"event","message":{"version":1,"event":"output_chunk","data":{"task_id":1,"sequence":0,"output":"alpha"}}}"#;
+const OMEGA: &str = r#"{"kind":"event","message":{"version":1,"event":"output_chunk","data":{"task_id":1,"sequence":1,"output":"omega"}}}"#;
+const END_ONE: &str = r#"{"kind":"event","message":{"version":1,"event":"output_end","data":{"task_id":1,"next_sequence":1}}}"#;
+const END_EMPTY: &str = r#"{"kind":"event","message":{"version":1,"event":"output_end","data":{"task_id":1,"next_sequence":0}}}"#;
+const FINAL_ALPHA: &str = r#"{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":1,"return_code":0,"output":"alpha"}}}"#;
+const FINAL_EMPTY: &str = r#"{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":1,"return_code":0,"output":""}}}"#;
+
+fn streaming_fixture(frames: &[&str], after: &str) -> StataSession {
+    let mut script = String::from(
+        r#"
+printf '%s\n' '{"kind":"event","message":{"version":1,"event":"ready","data":{"pid":'"$$"'},"streaming":true}}'
+IFS= read -r execute || exit 17
+"#,
+    );
+    for frame in frames {
+        script.push_str(&format!("printf '%s\\n' '{frame}'\n"));
+    }
+    script.push_str(after);
+    StataSession::with_config(fixture(None, &script), config()).unwrap()
+}
+
+#[test]
+fn matching_execution_before_output_end_is_rejected() {
+    let mut session = streaming_fixture(&[STARTED, ALPHA, FINAL_ALPHA, OMEGA], "");
+    let (task, mut output) = session.execute_streaming("display 1").unwrap();
+    assert_eq!(output.next_chunk().unwrap().unwrap().output, "alpha");
+    for result in [task.wait().map(|_| ()), output.next_chunk().map(|_| ())] {
+        assert!(
+            matches!(
+                result,
+                Err(StataError::Protocol(message)) if message.contains("before OutputEnd")
+            ),
+            "premature matching execution response was not rejected"
+        );
+    }
+    println!(
+        "an early Execution(alpha) followed by OutputChunk(omega) was rejected by both handles"
+    );
+}
+
+#[test]
+fn output_end_requires_a_started_task_and_exactly_one_marker() {
+    for (frames, expected) in [
+        (
+            &[STARTED, ALPHA, END_EMPTY, FINAL_ALPHA][..],
+            "invalid OutputEnd sequence",
+        ),
+        (&[END_EMPTY, FINAL_EMPTY][..], "unexpected OutputEnd"),
+        (
+            &[STARTED, END_EMPTY, END_EMPTY, FINAL_EMPTY][..],
+            "duplicate OutputEnd",
+        ),
+        (
+            &[STARTED, ALPHA, END_ONE, OMEGA, FINAL_ALPHA][..],
+            "output chunk after OutputEnd",
+        ),
+    ] {
+        let mut session = streaming_fixture(frames, "");
+        let (task, mut output) = session.execute_streaming("display 1").unwrap();
+        assert!(
+            matches!(task.wait(), Err(StataError::Protocol(message)) if message.contains(expected))
+        );
+        loop {
+            match output.next_chunk() {
+                Ok(Some(_)) => continue,
+                Err(StataError::Protocol(message)) if message.contains(expected) => break,
+                other => panic!("expected {expected}, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn output_end_waits_for_the_execution_result_even_on_an_empty_stream() {
+    for (frames, expected) in [
+        (&[STARTED, ALPHA, END_ONE, FINAL_ALPHA][..], "alpha"),
+        (&[STARTED, END_EMPTY, FINAL_EMPTY][..], ""),
+    ] {
+        let mut session = streaming_fixture(frames, "");
+        let (task, mut output) = session.execute_streaming("display 1").unwrap();
+        assert_eq!(collect_live_output(&mut output), expected);
+        assert_eq!(successful(task.wait().unwrap()), expected);
+    }
+
+    let mut session = streaming_fixture(&[STARTED, END_EMPTY], "");
+    let (task, mut output) = session.execute_streaming("display 1").unwrap();
+    assert!(matches!(task.wait(), Err(StataError::WorkerExited)));
+    assert!(matches!(output.next_chunk(), Err(StataError::WorkerExited)));
+}
+
+#[test]
+fn late_output_after_a_complete_execution_closes_the_connection() {
+    let after = format!("IFS= read -r shutdown || exit 17\nprintf '%s\\n' '{OMEGA}'\n");
+    let mut session = streaming_fixture(&[STARTED, ALPHA, END_ONE, FINAL_ALPHA], &after);
+    let (task, mut output) = session.execute_streaming("display 1").unwrap();
+    assert_eq!(collect_live_output(&mut output), "alpha");
+    assert_eq!(successful(task.wait().unwrap()), "alpha");
+    assert!(matches!(
+        session.shutdown(),
+        Err(StataError::Protocol(message)) if message.contains("unexpected output")
     ));
 }

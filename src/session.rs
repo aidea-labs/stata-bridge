@@ -103,6 +103,7 @@ struct OutputDispatch {
     next_sequence: u64,
     total_bytes: usize,
     digest: Sha256,
+    ended: bool,
 }
 
 struct ActiveTask {
@@ -258,6 +259,7 @@ impl StataSession {
                 next_sequence: 0,
                 total_bytes: 0,
                 digest: Sha256::new(),
+                ended: false,
             }),
         )?;
         let output = StataOutput {
@@ -483,6 +485,13 @@ impl StataOutput {
 }
 
 impl State {
+    fn started_output(&mut self, task_id: TaskId) -> Option<&mut OutputDispatch> {
+        self.active
+            .as_mut()
+            .filter(|active| active.id == task_id && active.started)
+            .and_then(|active| active.output.as_mut())
+    }
+
     fn ensure_open(&self) -> Result<(), StataError> {
         if let Some(error) = &self.failure {
             Err(error.clone())
@@ -628,17 +637,18 @@ impl Shared {
                     active.started = true;
                 }
                 EventKind::OutputChunk(chunk) => {
-                    let output = state
-                        .active
-                        .as_mut()
-                        .filter(|active| active.id == chunk.task_id && active.started)
-                        .and_then(|active| active.output.as_mut())
-                        .ok_or_else(|| {
-                            StataError::Protocol(format!(
-                                "unexpected output for task {}",
-                                chunk.task_id
-                            ))
-                        })?;
+                    let output = state.started_output(chunk.task_id).ok_or_else(|| {
+                        StataError::Protocol(format!(
+                            "unexpected output for task {}",
+                            chunk.task_id
+                        ))
+                    })?;
+                    if output.ended {
+                        return Err(StataError::Protocol(format!(
+                            "output chunk after OutputEnd for task {}",
+                            chunk.task_id
+                        )));
+                    }
                     if output.next_sequence != chunk.sequence
                         || chunk.output.is_empty()
                         || chunk.output.len() > MAX_CHUNK_BYTES
@@ -654,6 +664,25 @@ impl Shared {
                     output.total_bytes += chunk.output.len();
                     output.digest.update(chunk.output.as_bytes());
                     let _ = output.sender.send(chunk);
+                }
+                EventKind::OutputEnd {
+                    task_id,
+                    next_sequence,
+                } => {
+                    let output = state.started_output(task_id).ok_or_else(|| {
+                        StataError::Protocol(format!("unexpected OutputEnd for task {task_id}"))
+                    })?;
+                    if output.ended {
+                        return Err(StataError::Protocol(format!(
+                            "duplicate OutputEnd for task {task_id}"
+                        )));
+                    }
+                    if output.next_sequence != next_sequence {
+                        return Err(StataError::Protocol(format!(
+                            "invalid OutputEnd sequence for task {task_id}"
+                        )));
+                    }
+                    output.ended = true;
                 }
                 EventKind::Ready { .. } => {
                     return Err(StataError::Protocol("duplicate Ready event".into()));
@@ -683,7 +712,12 @@ impl Shared {
                     if let (Some(active), Ok(result)) = (&state.active, &result)
                         && let Some(stream) = &active.output
                     {
-                        if !active.started || stream.total_bytes != result.output.len() {
+                        if !stream.ended {
+                            return Err(StataError::Protocol(format!(
+                                "execution response before OutputEnd for task {id}"
+                            )));
+                        }
+                        if stream.total_bytes != result.output.len() {
                             return Err(StataError::Protocol(format!(
                                 "stream length differs from execution output for task {id}"
                             )));

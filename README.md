@@ -37,8 +37,13 @@ or false means the host must continue using ordinary `execute` requests. Rust
 hosts can query `supports_streaming()` on the worker after Ready or on the
 session. A request with method `execute_streaming` has the same parameters as
 `execute`. It opts into `output_chunk` events with `task_id`, zero-based
-`sequence`, and `output`. The request still ends in a regular `execution` or
-`error` response. Hosts using raw pipes should read worker messages continuously.
+`sequence`, and `output`. The per-task order is `task_started`, zero or more
+`output_chunk` events, then `output_end` and the final `execution` response.
+`output_end` carries the task ID and next expected sequence, including zero for
+an empty stream. The worker sends it after draining the native buffer. A
+submission or capture failure can return an `error` response without a
+terminator. Ordinary `execute` requests never receive an `output_end`. See the
+[version-1 JSON Lines examples](tests/fixtures/streaming-v1.jsonl).
 
 The streaming capture limit is 8 MiB of UTF-8 text and 65,536 fragments per task.
 A task exceeding the limit returns the `output_limit` worker error after native

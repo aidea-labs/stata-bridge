@@ -450,7 +450,7 @@ fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
     fs::create_dir(&directory.0).unwrap();
     fs::write(directory.0.join("backlog.do"), r#"quietly {
     set linesize 255
-    forvalues i=1/30000 {
+    forvalues i=1/36000 {
         noisily display "stream-item:" %05.0f `i' " abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz"
     }
     file open marker using "backlogged", write text replace
@@ -510,6 +510,7 @@ fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
         let mut sequence = 0;
         let mut chunks_after_ack = 0;
         let mut acknowledged = false;
+        let mut ended = false;
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let message = worker
@@ -520,11 +521,24 @@ fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
                     event: EventKind::OutputChunk(chunk),
                     ..
                 })) => {
+                    assert!(!ended, "chunk after OutputEnd");
                     assert_eq!(chunk.task_id, 7);
                     assert_eq!(chunk.sequence, sequence);
                     sequence += 1;
                     received.push_str(&chunk.output);
                     chunks_after_ack += usize::from(acknowledged);
+                }
+                Some(WorkerMessage::Event(Event {
+                    event:
+                        EventKind::OutputEnd {
+                            task_id: 7,
+                            next_sequence,
+                        },
+                    ..
+                })) => {
+                    assert!(!ended, "duplicate OutputEnd");
+                    assert_eq!(next_sequence, sequence);
+                    ended = true;
                 }
                 Some(WorkerMessage::Response(Response { id: 2, result, .. })) => {
                     assert!(!acknowledged);
@@ -534,7 +548,7 @@ fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
                             || matches!(result, ResponseResult::ShutdownAccepted) && !interrupt
                     );
                     assert!(
-                        received.matches("\nstream-item:").count() < 30000,
+                        received.matches("\nstream-item:").count() < 36000,
                         "control acknowledgement was queued behind all output"
                     );
                     acknowledged = true;
@@ -552,6 +566,7 @@ fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
                         },
                     ..
                 })) => {
+                    assert!(ended, "execution response before OutputEnd");
                     assert!(acknowledged);
                     assert!(chunks_after_ack > 0);
                     assert_eq!(return_code, i32::from(interrupt));
@@ -564,7 +579,7 @@ fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
         let mut lines = received
             .lines()
             .filter(|line| line.starts_with("stream-item:"));
-        for index in 1..=30000 {
+        for index in 1..=36000 {
             let line = lines.next().expect("missing output line");
             assert!(
                 line.starts_with(&format!("stream-item:{index:05} ")),
@@ -584,4 +599,67 @@ fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
             if interrupt { "Interrupt" } else { "Shutdown" }
         );
     }
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn native_stream_terminates_after_the_final_drain_even_when_empty() {
+    let mut worker = start(&env::temp_dir());
+    assert!(worker.supports_streaming());
+    for (id, command, expected) in [(1, "display 1+1", "2\n"), (2, "quietly display 0", "")] {
+        send(
+            &mut worker,
+            id,
+            RequestMethod::ExecuteStreaming {
+                task_id: id,
+                command: command.into(),
+            },
+        );
+        assert!(matches!(
+            worker.receive_message(TIMEOUT).unwrap(),
+            Some(WorkerMessage::Event(Event { event: EventKind::TaskStarted { task_id }, .. }))
+                if task_id == id
+        ));
+        let deadline = Instant::now() + TIMEOUT;
+        let mut actual = String::new();
+        let mut sequence = 0;
+        loop {
+            let message = worker
+                .receive_message(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            match message {
+                Some(WorkerMessage::Event(Event {
+                    event: EventKind::OutputChunk(chunk),
+                    ..
+                })) => {
+                    assert_eq!((chunk.task_id, chunk.sequence), (id, sequence));
+                    sequence += 1;
+                    actual.push_str(&chunk.output);
+                }
+                Some(WorkerMessage::Event(Event {
+                    event:
+                        EventKind::OutputEnd {
+                            task_id,
+                            next_sequence,
+                        },
+                    ..
+                })) => {
+                    assert_eq!((task_id, next_sequence), (id, sequence));
+                    break;
+                }
+                other => panic!("expected output or OutputEnd before execution, got {other:?}"),
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(sequence == 0, expected.is_empty());
+        assert!(matches!(
+            worker.receive_message(TIMEOUT).unwrap(),
+            Some(WorkerMessage::Response(Response {
+                id: request_id,
+                result: ResponseResult::Execution { task_id, return_code: 0, output },
+                ..
+            })) if request_id == id && task_id == id && output == actual
+        ));
+    }
+    shutdown(&mut worker, 3);
 }

@@ -28,7 +28,7 @@ pub enum RequestMethod {
         task_id: TaskId,
         command: String,
     },
-    /// Opt in to OutputChunk events before the normal Execution reply.
+    /// Opt in to output chunks and a stream terminator before the Execution reply.
     ExecuteStreaming {
         task_id: TaskId,
         command: String,
@@ -100,6 +100,13 @@ pub enum EventKind {
     },
     /// Incremental command output, sequenced from zero within each task.
     OutputChunk(OutputChunk),
+    /// All output for this task has been captured. A successful capture sends
+    /// this event before its Execution response, even when it emitted no chunks.
+    OutputEnd {
+        task_id: TaskId,
+        /// Number of emitted chunks, or the next sequence if there were more.
+        next_sequence: u64,
+    },
 }
 
 /// Message sent from the worker to the host.

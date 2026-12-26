@@ -3,4 +3,5 @@
 {"kind":"event","message":{"version":1,"event":"ready","data":{"pid":12345},"streaming":true}}
 {"kind":"event","message":{"version":1,"event":"task_started","data":{"task_id":7}}}
 {"kind":"event","message":{"version":1,"event":"output_chunk","data":{"task_id":7,"sequence":0,"output":"行\n"}}}
+{"kind":"event","message":{"version":1,"event":"output_end","data":{"task_id":7,"next_sequence":1}}}
 {"kind":"response","message":{"version":1,"id":9,"type":"execution","data":{"task_id":7,"return_code":0,"output":"行\n"}}}

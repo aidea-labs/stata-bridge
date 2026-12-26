@@ -271,11 +271,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             match result {
-                Ok(result) => ResponseResult::Execution {
-                    task_id: task.id,
-                    return_code: result.return_code,
-                    output: result.output,
-                },
+                Ok(result) => {
+                    // Streaming returns only after the reader has drained the
+                    // native tail and joined. Capture errors send no terminator.
+                    if task.streaming {
+                        connection.event(EventKind::OutputEnd {
+                            task_id: task.id,
+                            next_sequence: sequence,
+                        });
+                    }
+                    ResponseResult::Execution {
+                        task_id: task.id,
+                        return_code: result.return_code,
+                        output: result.output,
+                    }
+                }
                 Err(cause) => {
                     let code = if cause
                         .downcast_ref::<io::Error>()
