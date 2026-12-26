@@ -6,11 +6,7 @@ pub use base::{StataEdition, StataInstallation};
 pub use base::StataDiscovery as DiscoveryTrait;
 
 // Reject unsupported operating systems.
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "linux"
-)))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 compile_error!("Unsupported operating system");
 
 // macOS implementation.

@@ -37,10 +37,7 @@ pub trait StataDiscovery {
     fn discover(&self) -> Vec<StataInstallation>;
 
     /// Discover a Stata installation from a specified path.
-    fn discover_from_path(
-        &self,
-        path: &Path,
-    ) -> Option<StataInstallation>;
+    fn discover_from_path(&self, path: &Path) -> Option<StataInstallation>;
 
     /// Automatically select the preferred Stata installation.
     fn auto_select_installation(
@@ -58,5 +55,4 @@ pub trait StataDiscovery {
         // Discover the installation from the specified path.
         self.discover_from_path(Path::new(&path))
     }
-
 }
