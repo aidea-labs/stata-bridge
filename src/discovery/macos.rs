@@ -1,14 +1,121 @@
-use std::path::Path;
-
 use super::base::{StataDiscovery, StataEdition, StataInstallation};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Stata discovery implementation for macOS.
 pub struct MacOSDiscovery;
 
+impl MacOSDiscovery {
+    /// Discover Stata application bundles using Spotlight.
+    fn discover_via_spotlight(&self) -> Vec<PathBuf> {
+        let output = match Command::new("/usr/bin/mdfind")
+            .arg("-0")
+            .arg(r#"kMDItemCFBundleIdentifier == "com.stata.*""#)
+            .output()
+        {
+            Ok(output) if output.status.success() => output,
+            _ => return Vec::new(),
+        };
+
+        String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    /// Discover Stata application bundles in standard application directories.
+    fn discover_via_filesystem(&self) -> Vec<PathBuf> {
+        let mut roots = vec![PathBuf::from("/Applications")];
+
+        // Include the user's application directory.
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join("Applications"));
+        }
+
+        let mut candidates = Vec::new();
+
+        for root in roots {
+            Self::scan_directory(&root, 3, &mut candidates);
+        }
+
+        candidates
+    }
+
+    /// Recursively scan a directory for Stata application bundles.
+    fn scan_directory(directory: &Path, depth: usize, candidates: &mut Vec<PathBuf>) {
+        if depth == 0 {
+            return;
+        }
+
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+
+            if !path.is_dir() {
+                continue;
+            }
+
+            // Do not descend into application bundles.
+            if path.extension().is_some_and(|ext| ext == "app") {
+                if let Some(name) = path.file_name() {
+                    if name
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with("stata")
+                    {
+                        candidates.push(path);
+                    }
+                }
+
+                continue;
+            }
+
+            // Avoid recursively following symbolic links.
+            if path.is_symlink() {
+                continue;
+            }
+
+            Self::scan_directory(&path, depth - 1, candidates);
+        }
+    }
+}
+
 impl StataDiscovery for MacOSDiscovery {
-    /// Discover all Stata installations on macOS.
+    /// Discover all available Stata installations on macOS.
     fn discover(&self) -> Vec<StataInstallation> {
-        todo!("Implement macOS discovery")
+        // Collect candidates from both discovery mechanisms.
+        let mut candidates = self.discover_via_spotlight();
+        candidates.extend(self.discover_via_filesystem());
+
+        let mut seen = HashSet::new();
+        let mut installations = Vec::new();
+
+        for candidate in candidates {
+            // Resolve symbolic links and normalize the path.
+            let path = match fs::canonicalize(&candidate) {
+                Ok(path) => path,
+                Err(_) => continue,
+            };
+
+            // Skip duplicate installation paths.
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+
+            // Validate and parse the installation.
+            if let Some(installation) = self.discover_from_path(&path) {
+                installations.push(installation);
+            }
+        }
+
+        installations
     }
 
     /// Discover a Stata installation from a specified path.
