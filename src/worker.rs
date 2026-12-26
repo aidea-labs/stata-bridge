@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::discovery::StataInstallation;
-use crate::ipc::write_message;
+use crate::ipc::{append_frame, decode_frame, end_of_input, write_message};
 use crate::protocol::{
     Event, EventKind, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, PROTOCOL_VERSION, Request, RequestId,
     Response, WorkerMessage,
@@ -31,6 +31,7 @@ pub struct StataWorkerSender {
 pub struct StataWorkerReceiver {
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    oversized: bool,
     pending: VecDeque<WorkerMessage>,
 }
 
@@ -118,6 +119,7 @@ impl StataWorker {
             receiver: Some(StataWorkerReceiver {
                 output: BufReader::new(child.stdout.take().expect("piped worker stdout")),
                 partial: Vec::new(),
+                oversized: false,
                 pending: VecDeque::new(),
             }),
             ready: None,
@@ -374,10 +376,29 @@ impl StataWorkerReceiver {
                     }) => (bytes + chunk.output.len(), count + 1),
                     _ => (bytes, count),
                 });
+        let mut graph_bytes: usize = self
+            .pending
+            .iter()
+            .filter_map(|message| match message {
+                WorkerMessage::Event(Event {
+                    event: EventKind::GraphChunk { base64, .. },
+                    ..
+                }) => Some(base64.len()),
+                _ => None,
+            })
+            .sum();
+        // One maximum-sized transfer plus per-chunk Base64 padding.
+        let graph_budget = crate::graphics::MAX_GRAPH_BYTES
+            .div_ceil(crate::protocol::GRAPH_CHUNK_BYTES)
+            * crate::protocol::GRAPH_CHUNK_BYTES.div_ceil(3)
+            * 4;
         let deadline = Deadline::new(timeout);
         loop {
             if output_bytes > MAX_STREAM_BYTES || output_chunks > MAX_STREAM_CHUNKS {
                 return Err(io::Error::other("pending streaming output limit reached"));
+            }
+            if graph_bytes > graph_budget {
+                return Err(io::Error::other("pending graphics output limit reached"));
             }
             let message = self.read_message(&deadline)?.ok_or_else(|| {
                 io::Error::new(
@@ -396,12 +417,25 @@ impl StataWorkerReceiver {
                 output_bytes += chunk.output.len();
                 output_chunks += 1;
             }
+            if let WorkerMessage::Event(Event {
+                event: EventKind::GraphChunk { base64, .. },
+                ..
+            }) = &message
+            {
+                graph_bytes = graph_bytes.saturating_add(base64.len());
+            }
             self.pending.push_back(message);
             deadline.remaining()?;
         }
     }
 
     fn read_message(&mut self, deadline: &Deadline) -> io::Result<Option<WorkerMessage>> {
+        if self.oversized {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "worker connection exceeded the IPC frame limit",
+            ));
+        }
         let fd = self.output.get_ref().as_raw_fd();
         loop {
             let data = match self.output.fill_buf() {
@@ -417,24 +451,23 @@ impl StataWorkerReceiver {
                 Err(error) => return Err(error),
             };
             if data.is_empty() {
-                if self.partial.is_empty() {
-                    return Ok(None);
-                }
+                let result = end_of_input(&self.partial);
                 self.partial.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "worker stdout closed mid-message",
-                ));
+                return result;
             }
-            let newline = data.iter().position(|byte| *byte == b'\n');
-            let count = newline.map_or(data.len(), |index| index + 1);
-            self.partial.extend_from_slice(&data[..count]);
+            let (count, complete) = match append_frame(&mut self.partial, data) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    self.partial = Vec::new();
+                    self.oversized = true;
+                    return Err(error);
+                }
+            };
             self.output.consume(count);
-            if newline.is_some() {
-                let result = serde_json::from_slice(&self.partial);
+            if complete {
+                let result = decode_frame(&self.partial);
                 self.partial.clear();
-                let message =
-                    result.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let message = result?;
                 let version = match &message {
                     WorkerMessage::Event(event) => event.version,
                     WorkerMessage::Response(response) => response.version,

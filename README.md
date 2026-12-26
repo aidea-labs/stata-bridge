@@ -95,6 +95,96 @@ per-task limit, but an extreme burst that fills the native buffer between
 reads can still be truncated upstream. The C getter also uses NUL-terminated
 strings.
 
+## Native graphics
+
+Use a session-scoped handle to inspect and edit a named graph, copy out the
+editable Live GPH, or render an SVG or PDF preview in memory. Graphics is
+enabled for the verified macOS ARM64 StataNow MP 19.5.015 runtime.
+Check `session.supports_graphics()` before exposing the feature in a UI.
+
+```rust
+use stata_bridge::{GraphEdit, GraphFormat, MarkerColor, StataError, StataSession};
+
+fn preview(session: &mut StataSession) -> Result<Vec<u8>, StataError> {
+    for command in ["sysuse auto, clear", "scatter price mpg, name(g1, replace)"] {
+        let result = session.execute(command)?;
+        assert_eq!(result.return_code, 0, "{}", result.output);
+    }
+    let graph = session.get_graph("g1")?;
+    let properties = session.inspect_graph(&graph)?;
+    println!("Graph family: {}", properties.family);
+    session.edit_graph(&graph, GraphEdit::SetTitle("Price and fuel economy".into()))?;
+    session.edit_graph(&graph, GraphEdit::SetFirstPlotMarkerColor(MarkerColor::Red))?;
+    let native = session.serialize_graph(&graph)?;
+    assert!(!native.bytes.is_empty());
+    Ok(session.render_graph(&graph, GraphFormat::Svg)?.bytes)
+}
+```
+
+A handle identifies a Worker session, command generation and case-sensitive
+graph name. It remains valid through Graphics calls. Reacquire handles after
+any synchronous or streaming Stata command, which may replace, rename or
+delete a graph. The Worker rejects stale handles and handles from another
+session. Inspection exposes the graph family and first title line. Editing
+supports a single line of plain title text and a named marker fill for the
+first plot in the first twoway plot region. The verified marker-edit target
+is a scatterplot. The rest of the Graph Editor property tree is outside the
+MVP.
+
+Stata writes Live GPH, SVG and PDF through an anonymous pipe. Clients get
+bytes and may save them themselves. Graphics commands run in the same
+execution slot as ordinary commands. A busy session rejects additional work.
+An admitted Graphics operation continues draining after a caller timeout.
+Task interrupts apply to ordinary and streaming Stata commands. Shutdown
+drains the admitted Graphics operation under the existing worker deadline.
+
+Preview and edit can make the target the current Stata graph. Live GPH
+serialization saves and restores the original filename and dirty flag in
+Stata before reporting success or failure. A caller timeout leaves an
+admitted operation draining and running that restoration. Live GPH includes
+plotted data and is distinct from
+rendered previews. There is no fileless restore API or native PNG/JPEG output
+in this version. See the [native communication research](docs/native-graphics-communication.md).
+
+### Graphics protocol
+
+The worker advertises optional `message.graphics_protocol_version: 2` on
+Ready. API clients check that field before sending a Graphics request. A
+missing or incompatible version disables Graphics on that connection,
+including Graphics v1 Workers. The global JSON Lines version and the
+Streaming protocol remain at version 1.
+
+```jsonl
+{"version":1,"id":1,"method":"graphics","params":{"graphics_protocol_version":2,"operation":"list"}}
+{"version":1,"id":2,"method":"graphics","params":{"graphics_protocol_version":2,"operation":"get","name":"g1"}}
+```
+
+The final response has type `graphics` (or `error`). The `data.operation`
+discriminator is `list`, `handle`, `properties`, `edited` or `binary`.
+Send a returned handle back unchanged for `inspect`, `edit`, `serialize`
+or `render`. Render takes a `format` of `svg` or `pdf`. The `edit` field
+takes a tagged operation such as `{"type":"set_title","value":"New title"}`.
+Extra fields and malformed Graphics parameters return structured errors before
+any graph commands run.
+
+A successful binary reply consists of one or more `graph_chunk` events,
+exactly one `graph_end` event and the final `graphics` response. Chunk events
+carry `request_id`, zero-based `sequence` and `base64`. The end event
+contains the request ID, `next_sequence` (the chunk count), decoded `size`
+and the 32-byte `sha256` array. The final response repeats size and digest.
+The Host validates the entire sequence before returning bytes. A premature
+response, duplicate ending or data after the end is a protocol error. An
+error response from Stata ends a failed transfer without data. The decoded
+limit is 16 MiB with chunks up to 32 KiB. The Worker drains oversized native
+output without retaining it, then returns `graph_too_large`.
+
+Raw clients should drain the connection during a transfer. Control replies
+can appear between frames. An interrupted pipe or lost Worker invalidates
+an incomplete result. Either peer closes the connection when receiving a
+JSON Lines frame larger than 64 MiB, excluding the newline. The reader
+rejects the frame at the limit without reading the remainder. The cap
+accommodates the full Streaming transcript, including JSON string escaping.
+
 ## License
 
 [AGPL-3.0 LICENSE](LICENSE)

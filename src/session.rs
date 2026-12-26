@@ -6,13 +6,20 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+
 use sha2::{Digest, Sha256};
 
 use crate::error::StataError;
+use crate::graphics::{
+    GraphEdit, GraphFormat, GraphProperties, MAX_GRAPH_BYTES, NativeGraphData, NativeGraphHandle,
+    RenderedGraph,
+};
 use crate::protocol::{
-    EventKind, MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk, PROTOCOL_VERSION,
-    Request, RequestId, RequestMethod, ResponseResult, STREAMING_PROTOCOL_VERSION, TaskId,
-    WorkerMessage,
+    EventKind, GRAPH_CHUNK_BYTES, GRAPHICS_PROTOCOL_VERSION, GraphicsOperation, GraphicsRequest,
+    GraphicsResult, MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk,
+    PROTOCOL_VERSION, Request, RequestId, RequestMethod, ResponseResult,
+    STREAMING_PROTOCOL_VERSION, TaskId, WorkerMessage,
 };
 use crate::runtime::StataResult;
 use crate::worker::{StataWorker, StataWorkerConfig, StataWorkerReceiver, StataWorkerSender};
@@ -65,6 +72,7 @@ pub struct StataSession {
     config: StataSessionConfig,
     last_task: Option<StataTask>,
     streaming_protocol_version: Option<u32>,
+    graphics_protocol_version: Option<u32>,
 }
 
 /// A handle to one submitted Stata command.
@@ -108,10 +116,46 @@ struct OutputDispatch {
 }
 
 struct ActiveTask {
-    id: TaskId,
-    result: Completion<StataResult>,
-    started: bool,
-    output: Option<OutputDispatch>,
+    id: RequestId,
+    operation: ActiveOperation,
+}
+
+enum ActiveOperation {
+    Execute {
+        result: Completion<StataResult>,
+        started: bool,
+        output: Option<OutputDispatch>,
+    },
+    Graph {
+        reply: Completion<GraphReply>,
+        kind: GraphReplyKind,
+        bytes: Vec<u8>,
+        next_sequence: usize,
+        end: Option<(usize, [u8; 32])>,
+    },
+}
+
+type GraphReply = (GraphicsResult, Arc<Vec<u8>>);
+
+enum GraphReplyKind {
+    List,
+    Handle,
+    Properties,
+    Edited,
+    Binary,
+}
+
+impl GraphReplyKind {
+    fn accepts(&self, result: &GraphicsResult) -> bool {
+        matches!(
+            (self, result),
+            (Self::List, GraphicsResult::List { .. })
+                | (Self::Handle, GraphicsResult::Handle { .. })
+                | (Self::Properties, GraphicsResult::Properties { .. })
+                | (Self::Edited, GraphicsResult::Edited)
+                | (Self::Binary, GraphicsResult::Binary { .. })
+        )
+    }
 }
 
 struct PendingControl {
@@ -202,6 +246,7 @@ impl StataSession {
             config,
             last_task: None,
             streaming_protocol_version: ready.streaming_protocol_version,
+            graphics_protocol_version: ready.graphics_protocol_version,
         })
     }
 
@@ -320,12 +365,160 @@ impl StataSession {
             .send(&mut state, id, method, self.config.request_timeout)?;
         state.active = Some(ActiveTask {
             id,
-            result: Arc::clone(&task.result),
-            started: false,
-            output,
+            operation: ActiveOperation::Execute {
+                result: Arc::clone(&task.result),
+                started: false,
+                output,
+            },
         });
         self.last_task = Some(task.clone());
         Ok(task)
+    }
+
+    /// Whether this Worker advertises a compatible native graphics protocol.
+    pub fn supports_graphics(&self) -> bool {
+        self.graphics_protocol_version == Some(GRAPHICS_PROTOCOL_VERSION)
+    }
+
+    /// List the current in-memory graphs and obtain handles for them.
+    pub fn list_graphs(&mut self) -> Result<Vec<NativeGraphHandle>, StataError> {
+        let (GraphicsResult::List { graphs }, _) =
+            self.graph_request(GraphicsOperation::List {}, GraphReplyKind::List)?
+        else {
+            unreachable!("graph reply was checked by the reader")
+        };
+        Ok(graphs)
+    }
+
+    /// Obtain a session-scoped handle for a case-sensitive graph name.
+    pub fn get_graph(&mut self, name: impl Into<String>) -> Result<NativeGraphHandle, StataError> {
+        let (GraphicsResult::Handle { handle }, _) = self.graph_request(
+            GraphicsOperation::Get { name: name.into() },
+            GraphReplyKind::Handle,
+        )?
+        else {
+            unreachable!("graph reply was checked by the reader")
+        };
+        Ok(handle)
+    }
+
+    /// Read supported properties of the existing native graph.
+    pub fn inspect_graph(
+        &mut self,
+        handle: &NativeGraphHandle,
+    ) -> Result<GraphProperties, StataError> {
+        let (GraphicsResult::Properties { properties }, _) = self.graph_request(
+            GraphicsOperation::Inspect {
+                handle: handle.clone(),
+            },
+            GraphReplyKind::Properties,
+        )?
+        else {
+            unreachable!("graph reply was checked by the reader")
+        };
+        Ok(properties)
+    }
+
+    /// Apply a supported edit and redraw the same native graph.
+    pub fn edit_graph(
+        &mut self,
+        handle: &NativeGraphHandle,
+        edit: GraphEdit,
+    ) -> Result<(), StataError> {
+        self.graph_request(
+            GraphicsOperation::Edit {
+                handle: handle.clone(),
+                edit,
+            },
+            GraphReplyKind::Edited,
+        )?;
+        Ok(())
+    }
+
+    /// Serialize the existing graph as Live GPH in memory.
+    pub fn serialize_graph(
+        &mut self,
+        handle: &NativeGraphHandle,
+    ) -> Result<NativeGraphData, StataError> {
+        let (_, bytes) = self.graph_request(
+            GraphicsOperation::Serialize {
+                handle: handle.clone(),
+            },
+            GraphReplyKind::Binary,
+        )?;
+        Ok(NativeGraphData {
+            bytes: Arc::unwrap_or_clone(bytes),
+        })
+    }
+
+    /// Return the native SVG or PDF rendering in memory.
+    pub fn render_graph(
+        &mut self,
+        handle: &NativeGraphHandle,
+        format: GraphFormat,
+    ) -> Result<RenderedGraph, StataError> {
+        let (_, bytes) = self.graph_request(
+            GraphicsOperation::Render {
+                handle: handle.clone(),
+                format,
+            },
+            GraphReplyKind::Binary,
+        )?;
+        Ok(RenderedGraph {
+            format,
+            bytes: Arc::unwrap_or_clone(bytes),
+        })
+    }
+
+    fn graph_request(
+        &mut self,
+        operation: GraphicsOperation,
+        kind: GraphReplyKind,
+    ) -> Result<GraphReply, StataError> {
+        if self.worker.is_none() {
+            return Err(StataError::Closed);
+        }
+        if !self.supports_graphics() {
+            return Err(StataError::WorkerRejected {
+                code: "unsupported_graphics_protocol".into(),
+                message: "Worker did not advertise a compatible native graphics version".into(),
+            });
+        }
+        let start = Instant::now();
+        let timeout = self.config.request_timeout;
+        let reply = Arc::new(OnceLock::new());
+        let method = RequestMethod::Graphics(
+            serde_json::to_value(GraphicsRequest {
+                graphics_protocol_version: GRAPHICS_PROTOCOL_VERSION,
+                operation,
+            })
+            .map_err(|error| StataError::Protocol(error.to_string()))?,
+        );
+        {
+            let mut state = self.shared.lock();
+            state.ensure_open()?;
+            if state.active.is_some() {
+                return Err(StataError::Busy);
+            }
+            let id = state.allocate_id()?;
+            self.shared
+                .send(&mut state, id, method, remaining(start, timeout))?;
+            state.active = Some(ActiveTask {
+                id,
+                operation: ActiveOperation::Graph {
+                    reply: Arc::clone(&reply),
+                    kind,
+                    bytes: Vec::new(),
+                    next_sequence: 0,
+                    end: None,
+                },
+            });
+        }
+        // The reader continues to drain an admitted operation after a caller times out.
+        self.shared
+            .wait(start, timeout, "waiting for Stata graphics", |_| {
+                reply.get().cloned()
+            })
     }
 
     /// Retrieve the most recently submitted task, even after it finishes.
@@ -450,13 +643,14 @@ impl StataTask {
                     return Some(Err(error));
                 }
                 match &state.active {
-                    Some(active) if active.id == self.id && active.started => {
-                        Some(self.shared.send_control(
-                            state,
-                            ControlKind::Interrupt(self.id),
-                            remaining(start, timeout),
-                        ))
-                    }
+                    Some(ActiveTask {
+                        id,
+                        operation: ActiveOperation::Execute { started: true, .. },
+                    }) if *id == self.id => Some(self.shared.send_control(
+                        state,
+                        ControlKind::Interrupt(self.id),
+                        remaining(start, timeout),
+                    )),
                     Some(active) if active.id == self.id => None,
                     _ => Some(Err(StataError::TaskFinished)),
                 }
@@ -496,10 +690,18 @@ impl StataOutput {
 
 impl State {
     fn started_output(&mut self, task_id: TaskId) -> Option<&mut OutputDispatch> {
-        self.active
-            .as_mut()
-            .filter(|active| active.id == task_id && active.started)
-            .and_then(|active| active.output.as_mut())
+        match self.active.as_mut() {
+            Some(ActiveTask {
+                id,
+                operation:
+                    ActiveOperation::Execute {
+                        started: true,
+                        output,
+                        ..
+                    },
+            }) if *id == task_id => output.as_mut(),
+            _ => None,
+        }
     }
 
     fn ensure_open(&self) -> Result<(), StataError> {
@@ -624,7 +826,14 @@ impl Shared {
     fn finish(&self, state: &mut State, error: StataError) {
         if state.failure.is_none() {
             if let Some(active) = state.active.take() {
-                let _ = active.result.set(Err(error.clone()));
+                match active.operation {
+                    ActiveOperation::Execute { result, .. } => {
+                        let _ = result.set(Err(error.clone()));
+                    }
+                    ActiveOperation::Graph { reply, .. } => {
+                        let _ = reply.set(Err(error.clone()));
+                    }
+                }
             }
             state.controls.clear();
             state.sender.close();
@@ -636,16 +845,17 @@ impl Shared {
     fn dispatch(&self, state: &mut State, message: WorkerMessage) -> Result<(), StataError> {
         match message {
             WorkerMessage::Event(event) => match event.event {
-                EventKind::TaskStarted { task_id } => {
-                    let active = state
-                        .active
-                        .as_mut()
-                        .filter(|active| active.id == task_id && !active.started)
-                        .ok_or_else(|| {
-                            StataError::Protocol(format!("unexpected start for task {task_id}"))
-                        })?;
-                    active.started = true;
-                }
+                EventKind::TaskStarted { task_id } => match state.active.as_mut() {
+                    Some(ActiveTask {
+                        id,
+                        operation: ActiveOperation::Execute { started, .. },
+                    }) if *id == task_id && !*started => *started = true,
+                    _ => {
+                        return Err(StataError::Protocol(format!(
+                            "unexpected start for task {task_id}"
+                        )));
+                    }
+                },
                 EventKind::OutputChunk(chunk) => {
                     let output = state.started_output(chunk.task_id).ok_or_else(|| {
                         StataError::Protocol(format!(
@@ -694,6 +904,76 @@ impl Shared {
                     }
                     output.ended = true;
                 }
+                EventKind::GraphChunk {
+                    request_id,
+                    sequence,
+                    base64,
+                } => {
+                    let Some(ActiveTask {
+                        id,
+                        operation:
+                            ActiveOperation::Graph {
+                                kind: GraphReplyKind::Binary,
+                                bytes,
+                                next_sequence,
+                                end,
+                                ..
+                            },
+                    }) = state.active.as_mut()
+                    else {
+                        return Err(invalid_reply(request_id, "graphics chunk"));
+                    };
+                    if end.is_some()
+                        || *id != request_id
+                        || sequence != *next_sequence
+                        || base64.len() > GRAPH_CHUNK_BYTES.div_ceil(3) * 4
+                    {
+                        return Err(invalid_reply(request_id, "graphics chunk"));
+                    }
+                    let chunk = STANDARD
+                        .decode(base64)
+                        .map_err(|_| invalid_reply(request_id, "graphics chunk encoding"))?;
+                    if chunk.is_empty()
+                        || chunk.len() > GRAPH_CHUNK_BYTES
+                        || bytes.len() % GRAPH_CHUNK_BYTES != 0
+                        || chunk.len() > MAX_GRAPH_BYTES - bytes.len()
+                    {
+                        return Err(invalid_reply(request_id, "graphics chunk size"));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                    *next_sequence += 1;
+                }
+                EventKind::GraphEnd {
+                    request_id,
+                    next_sequence,
+                    size,
+                    sha256,
+                } => {
+                    let Some(ActiveTask {
+                        id,
+                        operation:
+                            ActiveOperation::Graph {
+                                kind: GraphReplyKind::Binary,
+                                bytes,
+                                next_sequence: received,
+                                end,
+                                ..
+                            },
+                    }) = state.active.as_mut()
+                    else {
+                        return Err(invalid_reply(request_id, "graphics end"));
+                    };
+                    if *id != request_id
+                        || end.is_some()
+                        || *received != next_sequence
+                        || size == 0
+                        || size != bytes.len()
+                        || sha256 != <[u8; 32]>::from(Sha256::digest(&*bytes))
+                    {
+                        return Err(invalid_reply(request_id, "graphics end"));
+                    }
+                    *end = Some((size, sha256));
+                }
                 EventKind::Ready { .. } => {
                     return Err(StataError::Protocol("duplicate Ready event".into()));
                 }
@@ -701,48 +981,73 @@ impl Shared {
             WorkerMessage::Response(response) => {
                 let id = response.id;
                 if state.active.as_ref().is_some_and(|active| active.id == id) {
-                    let result = match response.result {
-                        ResponseResult::Execution {
-                            task_id,
-                            return_code,
-                            output,
-                        } if task_id == id => Ok(StataResult {
-                            return_code,
-                            output,
-                        }),
-                        ResponseResult::Error { code, message } => {
-                            Err(StataError::WorkerRejected { code, message })
+                    // Keep the operation registered if the reply is invalid so
+                    // the reader can still wake its waiter with the protocol error.
+                    let active = state.active.as_mut().unwrap();
+                    match &mut active.operation {
+                        ActiveOperation::Execute { result, output, .. } => {
+                            let execution = match response.result {
+                                ResponseResult::Execution {
+                                    task_id,
+                                    return_code,
+                                    output,
+                                } if task_id == id => Ok(StataResult {
+                                    return_code,
+                                    output,
+                                }),
+                                ResponseResult::Error { code, message } => {
+                                    Err(StataError::WorkerRejected { code, message })
+                                }
+                                _ => return Err(invalid_reply(id, "execution")),
+                            };
+                            if let (Some(stream), Ok(result)) = (output, &execution) {
+                                if !stream.ended {
+                                    return Err(StataError::Protocol(format!(
+                                        "execution response before OutputEnd for task {id}"
+                                    )));
+                                }
+                                if stream.total_bytes != result.output.len() {
+                                    return Err(StataError::Protocol(format!(
+                                        "stream length differs from execution output for task {id}"
+                                    )));
+                                }
+                                if stream.digest.clone().finalize()
+                                    != Sha256::digest(result.output.as_bytes())
+                                {
+                                    return Err(StataError::Protocol(format!(
+                                        "stream content differs from execution output for task {id}"
+                                    )));
+                                }
+                            }
+                            let _ = result.set(execution);
                         }
-                        _ => {
-                            return Err(StataError::Protocol(format!(
-                                "invalid execution reply for request {id}"
-                            )));
-                        }
-                    };
-                    if let (Some(active), Ok(result)) = (&state.active, &result)
-                        && let Some(stream) = &active.output
-                    {
-                        if !stream.ended {
-                            return Err(StataError::Protocol(format!(
-                                "execution response before OutputEnd for task {id}"
-                            )));
-                        }
-                        if stream.total_bytes != result.output.len() {
-                            return Err(StataError::Protocol(format!(
-                                "stream length differs from execution output for task {id}"
-                            )));
-                        }
-                        if stream.digest.clone().finalize()
-                            != Sha256::digest(result.output.as_bytes())
-                        {
-                            return Err(StataError::Protocol(format!(
-                                "stream content differs from execution output for task {id}"
-                            )));
+                        ActiveOperation::Graph {
+                            reply,
+                            kind,
+                            bytes,
+                            end,
+                            ..
+                        } => {
+                            let graph_result = match response.result {
+                                ResponseResult::Graphics(result) if kind.accepts(&result) => {
+                                    if let GraphicsResult::Binary { size, sha256 } = &result
+                                        && *end != Some((*size, *sha256))
+                                    {
+                                        return Err(invalid_reply(id, "graphics payload"));
+                                    }
+                                    Ok((result, Arc::new(std::mem::take(bytes))))
+                                }
+                                ResponseResult::Error { code, message }
+                                    if bytes.is_empty() && end.is_none() =>
+                                {
+                                    Err(StataError::WorkerRejected { code, message })
+                                }
+                                _ => return Err(invalid_reply(id, "graphics")),
+                            };
+                            let _ = reply.set(graph_result);
                         }
                     }
-                    if let Some(active) = state.active.take() {
-                        let _ = active.result.set(result);
-                    }
+                    state.active = None;
                 } else if let Some(control) = state.controls.remove(&id) {
                     let result = match (control.kind, response.result) {
                         (
@@ -760,7 +1065,10 @@ impl Shared {
                         }
                     };
                     let _ = control.reply.set(result);
-                } else if id == 0 || id >= state.next_id {
+                } else if id == 0
+                    || id >= state.next_id
+                    || matches!(response.result, ResponseResult::Graphics(_))
+                {
                     return Err(StataError::Protocol(format!(
                         "reply for unknown request {id}"
                     )));
@@ -771,6 +1079,10 @@ impl Shared {
         self.changed.notify_all();
         Ok(())
     }
+}
+
+fn invalid_reply(id: RequestId, operation: &str) -> StataError {
+    StataError::Protocol(format!("invalid {operation} reply for request {id}"))
 }
 
 fn read_messages(mut receiver: StataWorkerReceiver, shared: &Shared) {

@@ -89,6 +89,7 @@ fn serialize_ready_event() {
         version: PROTOCOL_VERSION,
         streaming: None,
         streaming_protocol_version: None,
+        graphics_protocol_version: None,
         event: EventKind::Ready { pid: 12345 },
     });
 
@@ -130,6 +131,18 @@ fn reject_invalid_json() {
 }
 
 #[test]
+fn graphics_chunks_use_v1_framing() {
+    let wire = json!({
+        "kind":"event",
+        "message":{"version":1,"event":"graph_chunk","data":{
+            "request_id":2,"sequence":0,"base64":"U1ZH"
+        }}
+    });
+    let reply: WorkerMessage = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(reply).unwrap(), wire);
+}
+
+#[test]
 fn streams_output_without_changing_protocol_version() {
     let mut legacy = json!({
         "version": 1,
@@ -163,6 +176,7 @@ fn streams_output_without_changing_protocol_version() {
         version: PROTOCOL_VERSION,
         streaming: None,
         streaming_protocol_version: None,
+        graphics_protocol_version: None,
         event: EventKind::OutputChunk(OutputChunk {
             task_id: 7,
             sequence: 12,
@@ -217,6 +231,26 @@ fn ready_capability_round_trips_and_legacy_readers_accept_it() {
             if (*streaming, *streaming_protocol_version) == (capability, protocol_version)
         ));
         assert_eq!(serde_json::to_value(message).unwrap(), raw);
+
+        if protocol_version == Some(STREAMING_PROTOCOL_VERSION) {
+            let mut graphics_ready = raw;
+            graphics_ready["message"]["graphics_protocol_version"] =
+                json!(GRAPHICS_PROTOCOL_VERSION);
+            let legacy: LegacyReady =
+                serde_json::from_value(graphics_ready["message"].clone()).unwrap();
+            assert_eq!(legacy.version, PROTOCOL_VERSION);
+            assert!(matches!(legacy.event, LegacyEvent::Ready { pid: 12345 }));
+
+            let message: WorkerMessage = serde_json::from_value(graphics_ready.clone()).unwrap();
+            assert!(matches!(
+                &message,
+                WorkerMessage::Event(Event {
+                    graphics_protocol_version: Some(GRAPHICS_PROTOCOL_VERSION),
+                    ..
+                })
+            ));
+            assert_eq!(serde_json::to_value(message).unwrap(), graphics_ready);
+        }
     }
 
     for line in lines {

@@ -18,7 +18,7 @@ pub enum StataError {
     Protocol(String),
     /// The operation exceeded its deadline.
     Timeout(&'static str),
-    /// The session already has an execution in progress.
+    /// The session already has a runtime operation in progress.
     Busy,
     /// The worker exited or closed its connection unexpectedly.
     WorkerExited,
