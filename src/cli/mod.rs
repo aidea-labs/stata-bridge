@@ -19,6 +19,9 @@ struct Cli {
 enum Commands {
     /// Discover and configure Stata installations.
     Discovery(discovery::DiscoveryArgs),
+
+    /// Manage persistent configuration.
+    Config(config::ConfigArgs),
 }
 
 pub fn run() -> ExitCode {
@@ -26,5 +29,6 @@ pub fn run() -> ExitCode {
 
     match cli.command {
         Commands::Discovery(args) => discovery::run(args),
+        Commands::Config(args) => config::run(args),
     }
 }
