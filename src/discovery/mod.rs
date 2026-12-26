@@ -15,3 +15,15 @@ mod macos;
 
 #[cfg(target_os = "macos")]
 pub use macos::MacOSDiscovery as StataDiscovery;
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+pub use linux::LinuxDiscovery as StataDiscovery;
+
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(target_os = "windows")]
+pub use windows::WindowsDiscovery as StataDiscovery;
