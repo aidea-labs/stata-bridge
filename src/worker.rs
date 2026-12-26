@@ -74,6 +74,10 @@ impl StataWorker {
         let mut command = Command::new(path::absolute(&config.executable)?);
         command
             .env(
+                "STATA_BRIDGE_ENTRY_PATH",
+                path::absolute(&installation.entry_path)?,
+            )
+            .env(
                 "STATA_BRIDGE_INSTALL_DIR",
                 path::absolute(&installation.install_dir)?,
             )

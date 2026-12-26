@@ -305,6 +305,9 @@ fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
             _ => return Err("Invalid Stata edition in worker configuration".into()),
         };
         return Ok(StataInstallation {
+            entry_path: var_os("STATA_BRIDGE_ENTRY_PATH")
+                .ok_or("Missing worker Stata entry path")?
+                .into(),
             install_dir: install_dir.into(),
             executable: var_os("STATA_BRIDGE_EXECUTABLE")
                 .ok_or("Missing worker Stata executable")?

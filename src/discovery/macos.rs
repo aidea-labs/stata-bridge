@@ -189,6 +189,7 @@ impl StataDiscovery for MacOSDiscovery {
         Some(StataInstallation {
             version,
             edition,
+            entry_path: path,
             install_dir,
             executable,
             library: if library.is_file() {

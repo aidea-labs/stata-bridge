@@ -23,6 +23,7 @@ fn mock_installation(version: &str, edition: StataEdition, has_library: bool) ->
     StataInstallation {
         version: version.to_string(),
         edition,
+        entry_path: PathBuf::from("/mock/stata/stata"),
         install_dir: PathBuf::from("/mock/stata"),
         executable: PathBuf::from("/mock/stata/stata"),
         library: has_library.then(|| std::env::current_exe().unwrap()),

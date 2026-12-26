@@ -153,6 +153,7 @@ impl StataDiscovery for LinuxDiscovery {
             return Some(StataInstallation {
                 version,
                 edition,
+                entry_path: executable.clone(),
                 install_dir,
                 executable,
                 library: library.is_file().then_some(library),
