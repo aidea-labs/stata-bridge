@@ -513,7 +513,7 @@ impl Deadline {
 #[doc(hidden)]
 pub fn write_worker_message(
     pipe: &mut (impl Write + AsRawFd),
-    message: &impl serde::Serialize,
+    message: &WorkerMessage,
     timeout: Duration,
 ) -> io::Result<()> {
     write_message(

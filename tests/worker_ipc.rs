@@ -392,3 +392,196 @@ fn drop_and_terminate_reap_worker_processes() {
         println!("worker {pid} reaped; parent is still running");
     }
 }
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn replies_to_one_thousand_pings_after_a_temporary_read_pause() {
+    let mut worker = start(&env::temp_dir());
+    let (sender, receiver) = worker.split_io();
+    thread::scope(|scope| {
+        let deadline = Instant::now() + TIMEOUT;
+        let (sending, started) = mpsc::channel();
+        let requests = scope.spawn(move || {
+            for id in 1..=1000 {
+                sender
+                    .send_request(
+                        &request(id, RequestMethod::Ping),
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .unwrap();
+                if id == 1 {
+                    sending.send(()).unwrap();
+                }
+            }
+        });
+        started.recv_timeout(TIMEOUT).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        for id in 1..=1000 {
+            let message = receiver
+                .receive_message(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            assert!(
+                matches!(message,
+                    Some(WorkerMessage::Response(Response { id: actual, result: ResponseResult::Pong, .. }))
+                    if id == actual
+                ),
+                "missing or out-of-order Pong {id}: {message:?}"
+            );
+        }
+        requests.join().unwrap();
+    });
+    println!("received all 1,000 Pongs after pausing reads for 400 ms");
+    shutdown(&mut worker, 1001);
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn backlogged_stream_prioritizes_interrupt_and_shutdown_and_drains_in_order() {
+    struct TestDirectory(std::path::PathBuf);
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let directory = TestDirectory(
+        env::temp_dir().join(format!("stata-bridge-worker-output-{}", std::process::id())),
+    );
+    fs::create_dir(&directory.0).unwrap();
+    fs::write(directory.0.join("backlog.do"), r#"quietly {
+    set linesize 255
+    forvalues i=1/30000 {
+        noisily display "stream-item:" %05.0f `i' " abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz"
+    }
+    file open marker using "backlogged", write text replace
+    file write marker "ready"
+    file close marker
+    forvalues i=1/140 {
+        capture confirm file "release"
+        if _rc == 0 continue, break
+        sleep 100
+    }
+    confirm file "release"
+    noisily display ("TAIL" + "-AFTER-ACK")
+}
+"#).unwrap();
+
+    for interrupt in [true, false] {
+        if !interrupt {
+            fs::remove_file(directory.0.join("backlogged")).unwrap();
+        }
+        let mut worker = start(&directory.0);
+        assert!(worker.supports_streaming());
+        send(
+            &mut worker,
+            1,
+            RequestMethod::ExecuteStreaming {
+                task_id: 7,
+                command: "do backlog.do".into(),
+            },
+        );
+        let deadline = Instant::now() + TIMEOUT;
+        assert!(matches!(
+            worker.receive_message(TIMEOUT).unwrap(),
+            Some(WorkerMessage::Event(Event {
+                event: EventKind::TaskStarted { task_id: 7 },
+                ..
+            }))
+        ));
+        while !matches!(
+            fs::read_to_string(directory.0.join("backlogged")).as_deref(),
+            Ok("ready")
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "Stata did not finish writing the burst"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let method = if interrupt {
+            RequestMethod::Interrupt { task_id: 7 }
+        } else {
+            RequestMethod::Shutdown
+        };
+        send(&mut worker, 2, method);
+        thread::sleep(Duration::from_millis(400));
+        let mut received = String::new();
+        let mut sequence = 0;
+        let mut chunks_after_ack = 0;
+        let mut acknowledged = false;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let message = worker
+                .receive_message(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            match message {
+                Some(WorkerMessage::Event(Event {
+                    event: EventKind::OutputChunk(chunk),
+                    ..
+                })) => {
+                    assert_eq!(chunk.task_id, 7);
+                    assert_eq!(chunk.sequence, sequence);
+                    sequence += 1;
+                    received.push_str(&chunk.output);
+                    chunks_after_ack += usize::from(acknowledged);
+                }
+                Some(WorkerMessage::Response(Response { id: 2, result, .. })) => {
+                    assert!(!acknowledged);
+                    assert!(
+                        matches!(result, ResponseResult::InterruptAccepted { task_id: 7 })
+                            && interrupt
+                            || matches!(result, ResponseResult::ShutdownAccepted) && !interrupt
+                    );
+                    assert!(
+                        received.matches("\nstream-item:").count() < 30000,
+                        "control acknowledgement was queued behind all output"
+                    );
+                    acknowledged = true;
+                    if !interrupt {
+                        fs::write(directory.0.join("release"), "").unwrap();
+                    }
+                }
+                Some(WorkerMessage::Response(Response {
+                    id: 1,
+                    result:
+                        ResponseResult::Execution {
+                            task_id: 7,
+                            return_code,
+                            output,
+                        },
+                    ..
+                })) => {
+                    assert!(acknowledged);
+                    assert!(chunks_after_ack > 0);
+                    assert_eq!(return_code, i32::from(interrupt));
+                    assert!(received == output, "stream and final output differ");
+                    break;
+                }
+                other => panic!("unexpected backlog reply: {other:?}"),
+            }
+        }
+        let mut lines = received
+            .lines()
+            .filter(|line| line.starts_with("stream-item:"));
+        for index in 1..=30000 {
+            let line = lines.next().expect("missing output line");
+            assert!(
+                line.starts_with(&format!("stream-item:{index:05} ")),
+                "unexpected line {line}"
+            );
+        }
+        assert!(lines.next().is_none());
+        if interrupt {
+            assert!(received.to_ascii_lowercase().contains("--break--"));
+            shutdown(&mut worker, 3);
+        } else {
+            assert!(received.lines().any(|line| line == "TAIL-AFTER-ACK"));
+            finish(&mut worker);
+        }
+        println!(
+            "{} acknowledged with chunks still pending; received all {sequence} chunks in order",
+            if interrupt { "Interrupt" } else { "Shutdown" }
+        );
+    }
+}

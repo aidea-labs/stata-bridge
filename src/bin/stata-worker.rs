@@ -12,6 +12,10 @@ use stata_bridge::protocol::*;
 use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
 use stata_bridge::worker::{set_nonblocking, write_worker_message};
 
+#[path = "stata-worker/outbox.rs"]
+mod outbox;
+use outbox::Outbox;
+
 struct Task {
     request_id: RequestId,
     id: TaskId,
@@ -25,62 +29,35 @@ struct Tasks {
     used: HashSet<TaskId>,
 }
 
-const OUTBOX_BYTES: usize = 24 * 1024 * 1024;
-
+#[derive(Default)]
 struct Connection {
     tasks: Mutex<Tasks>,
-    outbox: mpsc::SyncSender<(WorkerMessage, usize)>,
-    queued_bytes: Arc<Mutex<usize>>,
+    outbox: Outbox,
 }
 
 impl Connection {
-    fn send(&self, message: WorkerMessage) -> io::Result<()> {
-        let bytes = match &message {
+    fn event(&self, event: EventKind) {
+        self.outbox.task(
             WorkerMessage::Event(Event {
-                event: EventKind::OutputChunk(chunk),
-                ..
-            }) => chunk.output.len(),
-            WorkerMessage::Response(Response {
-                result: ResponseResult::Execution { output, .. },
-                ..
-            }) => output.len(),
-            WorkerMessage::Response(Response {
-                result: ResponseResult::Error { code, message },
-                ..
-            }) => code.len() + message.len(),
-            _ => 0,
-        };
-        let mut queued = self.queued_bytes.lock().unwrap();
-        if bytes > OUTBOX_BYTES - *queued {
-            return Err(io::Error::other("worker output queue byte limit reached"));
-        }
-        *queued += bytes;
-        self.outbox.try_send((message, bytes)).map_err(|error| {
-            *queued -= bytes;
-            match error {
-                mpsc::TrySendError::Full(_) => io::Error::other("worker output queue is full"),
-                mpsc::TrySendError::Disconnected(_) => {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "worker output writer stopped")
-                }
-            }
-        })
+                version: PROTOCOL_VERSION,
+                streaming: None,
+                event,
+            }),
+            false,
+        );
     }
 
-    fn event(&self, event: EventKind) -> io::Result<()> {
-        self.send(WorkerMessage::Event(Event {
-            version: PROTOCOL_VERSION,
-            streaming: None,
-            event,
-        }))
+    fn respond(&self, id: RequestId, result: ResponseResult) {
+        self.outbox.control(response(id, result));
     }
+}
 
-    fn respond(&self, id: RequestId, result: ResponseResult) -> io::Result<()> {
-        self.send(WorkerMessage::Response(Response {
-            version: PROTOCOL_VERSION,
-            id,
-            result,
-        }))
-    }
+fn response(id: RequestId, result: ResponseResult) -> WorkerMessage {
+    WorkerMessage::Response(Response {
+        version: PROTOCOL_VERSION,
+        id,
+        result,
+    })
 }
 
 fn protocol_streams() -> io::Result<(File, File)> {
@@ -116,12 +93,13 @@ fn control(
 ) -> io::Result<()> {
     let mut reader = BufReader::new(input);
     while let Some(request) = read_message::<_, Request>(&mut reader)? {
+        connection.outbox.wait_for_control_slot();
         let id = request.id;
         if request.version != PROTOCOL_VERSION {
             connection.respond(
                 id,
                 error("unsupported_version", "Unsupported protocol version"),
-            )?;
+            );
             continue;
         }
 
@@ -173,11 +151,11 @@ fn control(
             }
             RequestMethod::Ping => ResponseResult::Pong,
             RequestMethod::Shutdown => {
-                connection.respond(id, ResponseResult::ShutdownAccepted)?;
+                connection.respond(id, ResponseResult::ShutdownAccepted);
                 break;
             }
         };
-        connection.respond(id, result)?;
+        connection.respond(id, result);
     }
     Ok(())
 }
@@ -225,36 +203,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string());
 
     let streaming = runtime.supports_streaming();
-    let (outbox, outgoing) = mpsc::sync_channel(512);
-    let queued_bytes = Arc::new(Mutex::new(0));
-    let writer_bytes = Arc::clone(&queued_bytes);
+    let connection = Arc::new(Connection::default());
+    connection.outbox.task(
+        WorkerMessage::Event(Event {
+            version: PROTOCOL_VERSION,
+            streaming: Some(streaming),
+            event: EventKind::Ready {
+                pid: std::process::id(),
+            },
+        }),
+        false,
+    );
     let writer = thread::Builder::new()
         .name("stata-ipc-writer".into())
-        .spawn(move || {
-            for (message, bytes) in outgoing {
-                *writer_bytes.lock().unwrap() -= bytes;
-                if let Err(error) =
-                    write_worker_message(&mut output, &message, Duration::from_secs(10))
-                {
-                    eprintln!("Stata worker output failed: {error}");
-                    // The connection may end in a partial JSON frame. Exit even
-                    // if Stata is still executing and the host stopped reading.
-                    std::process::exit(1);
+        .spawn({
+            let connection = Arc::clone(&connection);
+            move || {
+                while let Some((message, finished)) = connection.outbox.next() {
+                    if finished {
+                        // The final frame is now in the writer's hands.
+                        // Admission can resume without waiting for the pipe.
+                        connection.tasks.lock().unwrap().active = None;
+                    }
+                    if let Err(error) =
+                        write_worker_message(&mut output, &message, Duration::from_secs(10))
+                    {
+                        eprintln!("Stata worker IPC write failed: {error}");
+                        // A failed write may have emitted part of a frame.
+                        // Terminate the connection even if native code is still running.
+                        std::process::exit(1);
+                    }
                 }
             }
         })?;
-    let connection = Arc::new(Connection {
-        tasks: Mutex::default(),
-        outbox,
-        queued_bytes,
-    });
-    connection.send(WorkerMessage::Event(Event {
-        version: PROTOCOL_VERSION,
-        streaming: Some(streaming),
-        event: EventKind::Ready {
-            pid: std::process::id(),
-        },
-    }))?;
 
     let (execute, commands) = mpsc::sync_channel(1);
     let control_thread = thread::Builder::new().name("stata-control".into()).spawn({
@@ -263,8 +244,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     for task in commands {
-        let on_start = || connection.event(EventKind::TaskStarted { task_id: task.id });
-        let response = if task.streaming && !streaming {
+        let on_start = || {
+            connection.event(EventKind::TaskStarted { task_id: task.id });
+            Ok(())
+        };
+        let result = if task.streaming && !streaming {
             error(
                 "streaming_not_supported",
                 "Streaming requires the verified macOS ARM64 StataNow MP 19.5.015 library",
@@ -278,7 +262,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             task_id: task.id,
                             sequence,
                             output: output.to_owned(),
-                        }))?;
+                        }));
                         sequence += 1;
                         Ok(())
                     })
@@ -306,22 +290,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        // Publish completion before the control thread can admit another task.
-        let mut tasks = connection.tasks.lock().unwrap();
-        tasks.active = None;
-        connection.respond(task.request_id, response)?;
+        // Serialize the completion barrier with control replies and keep the
+        // slot occupied until the writer takes the final frame.
+        let _tasks = connection.tasks.lock().unwrap();
+        connection
+            .outbox
+            .task(response(task.request_id, result), true);
     }
 
-    // Shutdown and EOF stop admission and drain the one admitted task.
-    // Join the control thread to drop its handle before native shutdown,
-    // which may exit the process without returning.
-    control_thread
+    // Stop admission, then flush replies and task output before native shutdown.
+    let control_result = control_thread
         .join()
-        .map_err(|_| io::Error::other("Stata control thread panicked"))??;
-    drop(connection);
+        .map_err(|_| io::Error::other("Stata control thread panicked"));
+    connection.outbox.close();
     writer
         .join()
         .map_err(|_| io::Error::other("Stata IPC writer panicked"))?;
+    control_result??;
     unsafe { runtime.shutdown()? };
     Ok(())
 }

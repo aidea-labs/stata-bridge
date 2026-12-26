@@ -43,8 +43,16 @@ session. A request with method `execute_streaming` has the same parameters as
 The streaming capture limit is 8 MiB of UTF-8 text and 65,536 fragments per task.
 A task exceeding the limit returns the `output_limit` worker error after native
 execution ends. Session background reading lets a caller wait or send a break
-without draining the chunks first. The worker also has a bounded outbound queue
-and closes the connection if it cannot write a frame within 10 seconds.
+without draining the chunks first. The worker keeps control replies in a bounded
+queue and pauses request reading when that queue fills. Replies resume as the
+host reads from the pipe. Task output uses a separate bounded queue, so chunk
+traffic cannot consume the control queue's slots. The final execution response
+follows every chunk for its task.
+
+A raw client shares one JSON Lines pipe for all replies. The worker can switch
+between control and output at frame boundaries. If writing any frame fails or
+takes longer than 10 seconds, the worker closes the connection and exits with a
+failure status. The Session reports the broken connection as `WorkerExited`.
 
 ### Native behavior
 
