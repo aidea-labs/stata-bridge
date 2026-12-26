@@ -25,21 +25,6 @@ struct Tasks {
     used: HashSet<TaskId>,
 }
 
-// An optional Ready field lets a new host discover support without sending
-// a request older version-1 workers cannot parse.
-#[derive(serde::Serialize)]
-struct ReadyMessage<'a> {
-    kind: &'static str,
-    message: ReadyEvent<'a>,
-}
-
-#[derive(serde::Serialize)]
-struct ReadyEvent<'a> {
-    #[serde(flatten)]
-    event: &'a Event,
-    streaming: bool,
-}
-
 const OUTBOX_BYTES: usize = 24 * 1024 * 1024;
 
 struct Connection {
@@ -84,6 +69,7 @@ impl Connection {
     fn event(&self, event: EventKind) -> io::Result<()> {
         self.send(WorkerMessage::Event(Event {
             version: PROTOCOL_VERSION,
+            streaming: None,
             event,
         }))
     }
@@ -247,20 +233,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || {
             for (message, bytes) in outgoing {
                 *writer_bytes.lock().unwrap() -= bytes;
-                let timeout = Duration::from_secs(10);
-                let result = match &message {
-                    WorkerMessage::Event(event)
-                        if matches!(event.event, EventKind::Ready { .. }) =>
-                    {
-                        let ready = ReadyMessage {
-                            kind: "event",
-                            message: ReadyEvent { event, streaming },
-                        };
-                        write_worker_message(&mut output, &ready, timeout)
-                    }
-                    _ => write_worker_message(&mut output, &message, timeout),
-                };
-                if let Err(error) = result {
+                if let Err(error) =
+                    write_worker_message(&mut output, &message, Duration::from_secs(10))
+                {
                     eprintln!("Stata worker output failed: {error}");
                     // The connection may end in a partial JSON frame. Exit even
                     // if Stata is still executing and the host stopped reading.
@@ -273,9 +248,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         outbox,
         queued_bytes,
     });
-    connection.event(EventKind::Ready {
-        pid: std::process::id(),
-    })?;
+    connection.send(WorkerMessage::Event(Event {
+        version: PROTOCOL_VERSION,
+        streaming: Some(streaming),
+        event: EventKind::Ready {
+            pid: std::process::id(),
+        },
+    }))?;
 
     let (execute, commands) = mpsc::sync_channel(1);
     let control_thread = thread::Builder::new().name("stata-control".into()).spawn({

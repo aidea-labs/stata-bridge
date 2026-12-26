@@ -87,6 +87,7 @@ fn serialize_execution_response() {
 fn serialize_ready_event() {
     let message = WorkerMessage::Event(Event {
         version: PROTOCOL_VERSION,
+        streaming: None,
         event: EventKind::Ready { pid: 12345 },
     });
 
@@ -142,6 +143,7 @@ fn streams_output_without_changing_protocol_version() {
     ));
     let event = WorkerMessage::Event(Event {
         version: PROTOCOL_VERSION,
+        streaming: None,
         event: EventKind::OutputChunk(OutputChunk {
             task_id: 7,
             sequence: 12,
@@ -159,4 +161,43 @@ fn streams_output_without_changing_protocol_version() {
             }
         })
     );
+}
+
+#[test]
+fn ready_capability_round_trips_and_legacy_readers_accept_it() {
+    // This models the version-1 Ready wire type before it knew about streaming.
+    #[derive(serde::Deserialize)]
+    struct LegacyReady {
+        version: u32,
+        #[serde(flatten)]
+        event: LegacyEvent,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "event", content = "data", rename_all = "snake_case")]
+    enum LegacyEvent {
+        Ready { pid: u32 },
+    }
+
+    let mut lines = include_str!("fixtures/streaming-v1.jsonl").lines();
+    for capability in [None, Some(false), Some(true)] {
+        let raw: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let legacy: LegacyReady = serde_json::from_value(raw["message"].clone()).unwrap();
+        assert_eq!(legacy.version, 1);
+        assert!(matches!(legacy.event, LegacyEvent::Ready { pid: 12345 }));
+
+        let message: WorkerMessage = serde_json::from_value(raw.clone()).unwrap();
+        assert!(matches!(
+            &message,
+            WorkerMessage::Event(Event { streaming, event: EventKind::Ready { pid: 12345 }, .. })
+            if *streaming == capability
+        ));
+        assert_eq!(serde_json::to_value(message).unwrap(), raw);
+    }
+
+    for line in lines {
+        let raw: serde_json::Value = serde_json::from_str(line).unwrap();
+        let message: WorkerMessage = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), raw);
+    }
 }

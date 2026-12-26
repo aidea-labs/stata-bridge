@@ -60,6 +60,7 @@ fn start_task(worker: &mut StataWorker, id: RequestId, task_id: TaskId, command:
         Some(WorkerMessage::Event(Event {
             version: PROTOCOL_VERSION,
             event: EventKind::TaskStarted { task_id: started },
+            ..
         })) if started == task_id
     ));
 }

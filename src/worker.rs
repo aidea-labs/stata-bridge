@@ -32,7 +32,6 @@ pub struct StataWorkerReceiver {
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
     pending: VecDeque<WorkerMessage>,
-    streaming: bool,
 }
 
 /// Launch settings for a dedicated Stata worker.
@@ -120,7 +119,6 @@ impl StataWorker {
                 output: BufReader::new(child.stdout.take().expect("piped worker stdout")),
                 partial: Vec::new(),
                 pending: VecDeque::new(),
-                streaming: false,
             }),
             ready: None,
             child,
@@ -220,9 +218,10 @@ impl StataWorker {
     ///
     /// Call [Self::wait_ready] first.
     pub fn supports_streaming(&self) -> bool {
-        self.receiver
+        self.ready
             .as_ref()
-            .is_some_and(|receiver| receiver.streaming)
+            .and_then(|event| event.streaming)
+            .unwrap_or(false)
     }
 
     pub(crate) fn can_attach_session(&self) -> bool {
@@ -432,9 +431,10 @@ impl StataWorkerReceiver {
             self.partial.extend_from_slice(&data[..count]);
             self.output.consume(count);
             if newline.is_some() {
-                let result = self.decode_message();
+                let result = serde_json::from_slice(&self.partial);
                 self.partial.clear();
-                let message = result?;
+                let message =
+                    result.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 let version = match &message {
                     WorkerMessage::Event(event) => event.version,
                     WorkerMessage::Response(response) => response.version,
@@ -449,31 +449,6 @@ impl StataWorkerReceiver {
             }
             deadline.remaining()?;
         }
-    }
-    fn decode_message(&mut self) -> io::Result<WorkerMessage> {
-        let message = serde_json::from_slice(&self.partial)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if matches!(
-            &message,
-            WorkerMessage::Event(Event {
-                event: EventKind::Ready { .. },
-                ..
-            })
-        ) {
-            #[derive(serde::Deserialize)]
-            struct ReadyEnvelope {
-                message: ReadyFeatures,
-            }
-            #[derive(serde::Deserialize)]
-            struct ReadyFeatures {
-                #[serde(default)]
-                streaming: bool,
-            }
-            let features: ReadyEnvelope = serde_json::from_slice(&self.partial)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            self.streaming = features.message.streaming;
-        }
-        Ok(message)
     }
 }
 

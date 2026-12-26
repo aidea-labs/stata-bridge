@@ -78,6 +78,10 @@ pub enum ResponseResult {
 pub struct Event {
     pub version: u32,
 
+    /// Streaming capability advertised on Ready. Older workers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+
     #[serde(flatten)]
     pub event: EventKind,
 }
