@@ -89,6 +89,7 @@ fn serialize_ready_event() {
         version: PROTOCOL_VERSION,
         streaming: None,
         streaming_protocol_version: None,
+        graphics_protocol_version: None,
         event: EventKind::Ready { pid: 12345 },
     });
 
@@ -130,30 +131,12 @@ fn reject_invalid_json() {
 }
 
 #[test]
-fn graph_messages_use_protocol_one_and_only_send_metadata() {
-    let request: Request = serde_json::from_value(json!({
-        "version": 1, "id": 2, "method": "export_graph", "params": {"name": "g1"}
-    }))
-    .unwrap();
-    let RequestMethod::ExportGraph { name, options } = request.method else {
-        panic!("expected graph export");
-    };
-    assert_eq!(name, "g1");
-    assert_eq!(options, stata_bridge::GraphExportOptions::default());
-
+fn graphics_chunks_use_v1_framing() {
     let wire = json!({
-        "kind": "response",
-        "message": {
-            "version": 1, "id": 2, "type": "graph_export",
-            "data": {"artifact": {
-                "graph": {"name": "g1"},
-                "format": "svg",
-                "mime_type": "image/svg+xml",
-                "size_bytes": 400,
-                "path": "/local/graph.svg",
-                "managed": true
-            }}
-        }
+        "kind":"event",
+        "message":{"version":1,"event":"graph_chunk","data":{
+            "request_id":2,"sequence":0,"base64":"U1ZH"
+        }}
     });
     let reply: WorkerMessage = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(reply).unwrap(), wire);
@@ -193,6 +176,7 @@ fn streams_output_without_changing_protocol_version() {
         version: PROTOCOL_VERSION,
         streaming: None,
         streaming_protocol_version: None,
+        graphics_protocol_version: None,
         event: EventKind::OutputChunk(OutputChunk {
             task_id: 7,
             sequence: 12,

@@ -1,44 +1,49 @@
 #![cfg(target_os = "macos")]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use serde_json::json;
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery};
 use stata_bridge::graphics::MAX_GRAPH_BYTES;
+use stata_bridge::protocol::{Request, RequestMethod, ResponseResult};
 use stata_bridge::worker::StataWorker;
 use stata_bridge::{
-    GraphArtifact, GraphExportOptions, GraphFormat, StataError, StataSession, StataSessionConfig,
+    GraphEdit, GraphFormat, MarkerColor, StataError, StataSession, StataSessionConfig,
     StataWorkerConfig,
 };
 
-fn session(directory: &Path) -> StataSession {
+fn config(directory: &Path) -> StataWorkerConfig {
     let app = std::env::var_os("STATA_APP_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into());
     let installation = StataDiscovery
         .discover_from_path(&app)
-        .expect("discover a licensed Stata app");
-    println!("Stata {:?} {}", installation.edition, installation.version);
+        .expect("licensed Stata app");
     let mut worker = StataWorkerConfig::new(env!("CARGO_BIN_EXE_stata-worker"), installation);
     worker.current_dir = Some(directory.into());
-    StataSession::spawn(&worker, StataSessionConfig::default()).unwrap()
+    worker
 }
 
-fn run(session: &mut StataSession, command: &str) -> String {
-    let result = session.execute(command).unwrap();
+fn session(directory: &Path) -> StataSession {
+    StataSession::spawn(&config(directory), StataSessionConfig::default()).unwrap()
+}
+
+fn run(stata: &mut StataSession, command: &str) -> String {
+    let result = stata.execute(command).unwrap();
     assert_eq!(result.return_code, 0, "{command}: {}", result.output);
     result.output.trim().to_owned()
 }
 
-fn names(session: &mut StataSession) -> Vec<String> {
-    let mut names: Vec<_> = session
+fn names(stata: &mut StataSession) -> Vec<String> {
+    let mut names: Vec<_> = stata
         .list_graphs()
         .unwrap()
         .into_iter()
-        .map(|graph| graph.name)
+        .map(|graph| graph.name().to_owned())
         .collect();
     names.sort();
     names
@@ -51,285 +56,428 @@ fn rejects<T: std::fmt::Debug>(result: Result<T, StataError>, expected: &str) {
     );
 }
 
-fn options(format: GraphFormat, width: u32, height: u32) -> GraphExportOptions {
-    GraphExportOptions {
-        format,
-        width: Some(width),
-        height: Some(height),
-    }
-}
-
-fn check_artifact(artifact: &GraphArtifact, name: &str, format: GraphFormat) -> Vec<u8> {
-    assert!(artifact.path.is_absolute());
-    assert_eq!(artifact.graph.name, name);
-    assert_eq!(artifact.format, format);
-    assert_eq!(artifact.mime_type, format.mime_type());
-    let content = fs::read(&artifact.path).unwrap();
-    assert_eq!(content.len() as u64, artifact.size_bytes);
-    assert!(!content.is_empty());
-    content
-}
-
-fn command_output(command: &mut Command) -> String {
-    let output = command.output().unwrap();
-    assert!(output.status.success(), "{command:?}: {:?}", output);
-    String::from_utf8(output.stdout).unwrap()
+fn verify_svg(bytes: &[u8]) {
+    let mut child = Command::new("/usr/bin/xmllint")
+        .args(["--noout", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
 #[ignore = "requires a licensed Stata installation"]
-fn native_graphs_round_trip_via_session() {
+fn fileless_graphs_round_trip_via_session() {
     let directory = tempfile::tempdir().unwrap();
     let mut stata = session(directory.path());
     let mut other = session(directory.path());
-    let svg = options(GraphFormat::Svg, 900, 600);
-
+    assert!(stata.supports_graphics());
     assert!(names(&mut stata).is_empty());
+
     run(&mut stata, "set graphics off");
     run(&mut stata, "sysuse auto, clear");
-    run(&mut stata, "scatter price mpg, title(Bridge Default)");
-    run(&mut stata, "graph save disk_only.gph");
     run(
         &mut stata,
-        "scatter price mpg, name(sales, replace) title(Bridge Sales)",
+        "scatter price mpg, title(Original Title) name(g1)",
     );
     run(
         &mut stata,
-        "scatter mpg weight, name(汽车图, replace) nodraw title(Bridge Mileage)",
+        "scatter mpg weight, title(Other graph) name(汽车图) nodraw",
     );
-    assert_eq!(names(&mut stata), ["Graph", "sales", "汽车图"]);
+    let mut expected = vec!["g1".into(), "汽车图".into()];
+    for i in 0..8 {
+        let name = format!("graph_long_name_for_probe_{i:05}");
+        run(&mut stata, &format!("graph copy g1 {name}"));
+        expected.push(name);
+    }
+    run(&mut stata, "set rmsg on");
+    expected.sort();
+    assert_eq!(names(&mut stata), expected);
+    run(&mut stata, "set rmsg off");
     assert!(names(&mut other).is_empty());
-    rejects(other.export_graph("sales", svg), "graph_not_found");
 
+    run(&mut other, "set graphics off");
     run(&mut other, "sysuse auto, clear");
-    run(
-        &mut other,
-        "histogram price, name(sales, replace) title(Other Session)",
-    );
-    let other_svg = other.export_graph("sales", svg).unwrap();
+    run(&mut other, "scatter price weight, name(g1)");
+    run(&mut stata, "summarize price, meanonly");
+    let graph = stata.get_graph("g1").unwrap();
+    let other_graph = other.get_graph("g1").unwrap();
+    assert_ne!(graph.session_id(), other_graph.session_id());
+    rejects(other.inspect_graph(&graph), "stale_graph_handle");
+    let props = stata.inspect_graph(&graph).unwrap();
+    assert_eq!(props.family, "twoway");
+    assert_eq!(props.title, "Original Title");
+    let hidden = stata.get_graph("汽车图").unwrap();
+    assert_eq!(stata.inspect_graph(&hidden).unwrap().title, "Other graph");
     assert!(
-        String::from_utf8(check_artifact(&other_svg, "sales", GraphFormat::Svg))
+        stata
+            .render_graph(&hidden, GraphFormat::Svg)
             .unwrap()
-            .contains("Other Session")
+            .bytes
+            .len()
+            > 1000
     );
-    assert_eq!(names(&mut other), ["sales"]);
+    let original = stata.render_graph(&graph, GraphFormat::Svg).unwrap();
+    let original_gph = stata.serialize_graph(&graph).unwrap();
 
-    let last_task = stata.execute_async("summarize price, meanonly").unwrap();
-    assert_eq!(last_task.wait().unwrap().return_code, 0);
-    let mean = run(&mut stata, "display r(mean)");
-    let summary_task = stata.last_task().unwrap().id();
-    let first = stata.export_graph("sales", svg).unwrap();
-    assert!(first.managed);
-    let inside_store = first.path.with_file_name("keep.svg");
-    assert!(matches!(
-        stata.export_graph_to("sales", svg, &inside_store),
-        Err(StataError::GraphFile(_))
-    ));
-    assert!(!inside_store.exists());
-    let first_bytes = check_artifact(&first, "sales", GraphFormat::Svg);
-    let xml = String::from_utf8(first_bytes.clone()).unwrap();
-    assert!(xml.contains("Bridge Sales") && xml.contains("generated SVG file"));
-    assert!(xml.contains("width=\"900px\"") && xml.contains("height=\"600px\""));
-    command_output(
-        Command::new("/usr/bin/xmllint")
-            .arg("--noout")
-            .arg(&first.path),
-    );
-
-    let output_path = directory.path().join("keep $` \" mileage.png");
-    let png = stata
-        .export_graph_to("汽车图", options(GraphFormat::Png, 900, 600), &output_path)
+    stata
+        .edit_graph(&graph, GraphEdit::SetTitle("Edited native title".into()))
         .unwrap();
-    let png_bytes = check_artifact(&png, "汽车图", GraphFormat::Png);
-    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert!(!png.managed);
-    let tiff = directory.path().join("decoded.tiff");
-    command_output(
-        Command::new("/usr/bin/sips")
-            .args(["-s", "format", "tiff"])
-            .arg(&output_path)
-            .arg("--out")
-            .arg(&tiff),
-    );
-    let decoded = command_output(
-        Command::new("/usr/bin/sips")
-            .args(["-g", "pixelWidth", "-g", "pixelHeight"])
-            .arg(&tiff),
-    );
-    assert!(decoded.contains("pixelWidth: 900") && decoded.contains("pixelHeight: 600"));
-    assert!(fs::metadata(tiff).unwrap().len() > 900 * 600);
-
-    let pdf = stata
-        .export_graph("sales", options(GraphFormat::Pdf, 576, 384))
+    stata
+        .edit_graph(&graph, GraphEdit::SetFirstPlotMarkerColor(MarkerColor::Red))
         .unwrap();
-    let pdf_bytes = check_artifact(&pdf, "sales", GraphFormat::Pdf);
-    assert!(pdf_bytes.starts_with(b"%PDF-"));
-    let structure = String::from_utf8_lossy(&pdf_bytes);
-    for token in [
-        "/Type /Page",
-        "/MediaBox [ 0 0 432 288 ]",
-        "/Contents",
-        "startxref",
-        "%%EOF",
-    ] {
-        assert!(structure.contains(token), "PDF is missing {token}");
-    }
+    rejects(
+        stata.edit_graph(&graph, GraphEdit::SetTitle("bad \" quote".into())),
+        "invalid_graph_edit",
+    );
+    assert_eq!(
+        stata.inspect_graph(&graph).unwrap().title,
+        "Edited native title"
+    );
+    rejects(stata.inspect_graph(&other_graph), "stale_graph_handle");
+    let updated = stata.render_graph(&graph, GraphFormat::Svg).unwrap().bytes;
+    verify_svg(&updated);
+    let svg = String::from_utf8(updated).unwrap();
+    assert!(svg.contains("Edited native title") && svg.contains("fill:#FF0000"));
+    assert!(
+        String::from_utf8(original.bytes)
+            .unwrap()
+            .contains("Original Title")
+    );
+    let gph = stata.serialize_graph(&graph).unwrap();
+    assert!(gph.bytes.starts_with(b"StataFileTM:00001:01000:LiveGPH:"));
+    assert!(
+        gph.bytes
+            .windows(b"Edited native title".len())
+            .any(|part| part == b"Edited native title")
+    );
+    assert_ne!(gph.bytes, original_gph.bytes);
+    assert!(names(&mut stata).contains(&"g1".into()));
+    let pdf = stata.render_graph(&graph, GraphFormat::Pdf).unwrap().bytes;
+    assert!(pdf.starts_with(b"%PDF-") && pdf.trim_ascii_end().ends_with(b"%%EOF"));
+    assert!(
+        pdf.windows(b"/Contents".len())
+            .any(|part| part == b"/Contents")
+    );
+    // Quartz decodes the PDF directly from stdin. The test creates no graph files.
+    let mut quartz = Command::new("/usr/bin/swift")
+        .args(["-e", "import PDFKit; import Foundation; let bytes = FileHandle.standardInput.readDataToEndOfFile(); let document = PDFDocument(data: bytes)!; precondition(document.pageCount == 1); withExtendedLifetime(document) { precondition(document.page(at: 0)!.thumbnail(of: NSSize(width: 200, height: 120), for: .mediaBox).isValid) }"])
+        .stdin(Stdio::piped()).spawn().unwrap();
+    quartz.stdin.take().unwrap().write_all(&pdf).unwrap();
+    assert!(quartz.wait().unwrap().success());
 
-    assert_eq!(stata.last_task().unwrap().id(), summary_task);
-    assert_eq!(run(&mut stata, "display r(mean)"), mean);
-    assert_eq!(run(&mut stata, "display c(graphics)"), "off");
-    assert_eq!(run(&mut stata, "display _N"), "74");
-    run(&mut stata, "regress price mpg");
-
+    assert_eq!(run(&mut stata, "display r(N)"), "74");
+    let task = stata.execute_async("sleep 1000").unwrap();
+    assert!(matches!(stata.list_graphs(), Err(StataError::Busy)));
+    task.interrupt().unwrap();
+    assert_eq!(task.wait().unwrap().return_code, 1);
     run(
         &mut stata,
-        "scatter price weight, name(sales, replace) title(Replacement)",
-    );
-    assert_eq!(names(&mut stata), ["Graph", "sales", "汽车图"]);
-    let replacement = stata.export_graph("sales", svg).unwrap();
-    assert_ne!(first.path, replacement.path);
-    assert!(
-        String::from_utf8(fs::read(&replacement.path).unwrap())
-            .unwrap()
-            .contains("Replacement")
-    );
-    assert_eq!(fs::read(&first.path).unwrap(), first_bytes);
-    run(&mut stata, "graph drop sales");
-    assert_eq!(names(&mut stata), ["Graph", "汽车图"]);
-    rejects(stata.export_graph("sales", svg), "graph_not_found");
-    rejects(stata.export_graph("disk_only", svg), "graph_not_found");
-    rejects(
-        stata.export_graph("汽车图) replace", svg),
-        "invalid_graph_name",
+        "scatter price weight, title(Replacement) name(g1, replace)",
     );
     rejects(
-        stata.export_graph("汽车图", options(GraphFormat::Png, 9000, 600)),
-        "invalid_graph_options",
+        stata.edit_graph(&graph, GraphEdit::SetTitle("old".into())),
+        "stale_graph_handle",
     );
-    assert!(matches!(
-        stata.export_graph_to("汽车图", svg, &output_path),
-        Err(StataError::GraphFile(_))
-    ));
-    assert_eq!(fs::read(&output_path).unwrap(), png_bytes);
+    let replacement = stata.get_graph("g1").unwrap();
+    assert_ne!(replacement, graph);
+    assert_eq!(
+        stata.inspect_graph(&replacement).unwrap().title,
+        "Replacement"
+    );
+    run(&mut stata, "graph drop g1");
+    rejects(stata.inspect_graph(&replacement), "stale_graph_handle");
+    rejects(stata.get_graph("g1"), "graph_not_found");
+    assert_eq!(other.inspect_graph(&other_graph).unwrap().family, "twoway");
 
-    let task = stata.execute_async("sleep 500").unwrap();
-    assert!(matches!(stata.list_graphs(), Err(StataError::Busy)));
-    assert!(matches!(
-        stata.export_graph("汽车图", svg),
-        Err(StataError::Busy)
-    ));
+    let (task, mut output) = stata.execute_streaming("display _N").unwrap();
+    let mut streamed = String::new();
+    while let Some(chunk) = output.next_chunk().unwrap() {
+        streamed.push_str(&chunk.output);
+    }
+    assert_eq!(streamed.trim(), "74");
     assert_eq!(task.wait().unwrap().return_code, 0);
-
-    if let Some(samples) = std::env::var_os("STATA_GRAPH_SAMPLE_DIR") {
-        export_review_samples(&mut stata, Path::new(&samples));
-    }
     stata.shutdown().unwrap();
-    for artifact in [first, pdf, replacement] {
-        assert!(!artifact.path.exists());
-        assert!(!artifact.path.parent().unwrap().exists());
-    }
-    assert_eq!(fs::read(output_path).unwrap(), png_bytes);
-    assert!(other_svg.path.is_file());
-    other.terminate().unwrap();
-    assert!(!other_svg.path.exists());
-    assert!(!other_svg.path.parent().unwrap().exists());
+    other.shutdown().unwrap();
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 #[test]
 #[ignore = "requires a licensed Stata installation"]
-fn large_graphs_use_files_and_respect_the_size_limit() {
+fn large_graphs_are_bounded_and_leave_no_files() {
     let directory = tempfile::tempdir().unwrap();
     let mut stata = session(directory.path());
     run(&mut stata, "set graphics off");
     run(&mut stata, "set obs 18000");
     run(&mut stata, "generate x = mod(_n, 999)");
     run(&mut stata, "generate y = mod(_n*137, 991)");
-    run(&mut stata, "scatter y x, name(big, replace) nodraw");
-    let artifact = stata
-        .export_graph("big", GraphExportOptions::default())
-        .unwrap();
-    println!("Large SVG: {} bytes", artifact.size_bytes);
-    assert!(artifact.size_bytes > 1024 * 1024 && artifact.size_bytes <= MAX_GRAPH_BYTES);
-    command_output(
-        Command::new("/usr/bin/xmllint")
-            .arg("--noout")
-            .arg(&artifact.path),
-    );
-    let parent = artifact.path.parent().unwrap();
-    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    run(&mut stata, "scatter y x, name(big) nodraw");
+    let graph = stata.get_graph("big").unwrap();
+    let bytes = stata.render_graph(&graph, GraphFormat::Svg).unwrap().bytes;
+    assert!((1024 * 1024..=MAX_GRAPH_BYTES).contains(&bytes.len()));
+    println!("Rendered large SVG: {} bytes", bytes.len());
+    verify_svg(&bytes);
 
     run(&mut stata, "set obs 180000");
     run(&mut stata, "replace x = mod(_n, 999)");
     run(&mut stata, "replace y = mod(_n*137, 991)");
     run(&mut stata, "scatter y x, name(big, replace) nodraw");
-    let result = stata.export_graph("big", GraphExportOptions::default());
-    println!("Oversized export: {result:?}");
-    rejects(result, "graph_too_large");
-    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
-    fs::remove_file(&artifact.path).unwrap();
-    assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+    let graph = stata.get_graph("big").unwrap();
+    rejects(
+        stata.render_graph(&graph, GraphFormat::Svg),
+        "graph_too_large",
+    );
     assert_eq!(run(&mut stata, "display _N"), "180000");
     stata.shutdown().unwrap();
-    assert!(!parent.exists());
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
 #[test]
-fn timed_out_export_keeps_runtime_busy_and_releases_the_late_artifact() {
+#[ignore = "requires a licensed Stata installation"]
+fn malformed_graphics_request_keeps_worker_alive() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut worker = StataWorker::spawn_with_config(&config(directory.path())).unwrap();
+    let timeout = Duration::from_secs(8);
+    worker.wait_ready(timeout).unwrap();
+    for (id, params, expected) in [
+        (
+            1,
+            json!({"graphics_protocol_version":1,"operation":"render","format":"png"}),
+            "invalid_graphics_params",
+        ),
+        (
+            2,
+            json!({"graphics_protocol_version":99,"operation":"list"}),
+            "unsupported_graphics_protocol",
+        ),
+        (3, json!(null), "invalid_graphics_params"),
+    ] {
+        worker
+            .send_request(
+                &Request {
+                    version: 1,
+                    id,
+                    method: RequestMethod::Graphics(params),
+                },
+                timeout,
+            )
+            .unwrap();
+        let response = worker.receive_response(id, timeout).unwrap();
+        assert!(
+            matches!(&response.result, ResponseResult::Error { code, .. } if code == expected),
+            "{response:?}"
+        );
+    }
+    worker
+        .send_request(
+            &Request {
+                version: 1,
+                id: 4,
+                method: RequestMethod::Execute {
+                    task_id: 4,
+                    command: "display 21".into(),
+                },
+            },
+            timeout,
+        )
+        .unwrap();
+    let response = worker.receive_response(4, timeout).unwrap();
+    assert!(
+        matches!(response.result, ResponseResult::Execution { return_code: 0, output, .. } if output.trim() == "21")
+    );
+    assert!(worker.wait_timeout(timeout).unwrap().success());
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn sync_without_temp_directory() {
+    if std::env::var_os("BRIDGE_TEST_INVALID_TMP").is_some() {
+        let directory = PathBuf::from(std::env::var_os("STATATMP").unwrap());
+        let mut stata = session(&directory);
+        assert_eq!(run(&mut stata, "display 42"), "42");
+        stata.shutdown().unwrap();
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sync_without_temp_directory", "--ignored"])
+        .env("TMPDIR", directory.path().join("does-not-exist"))
+        .env("STATATMP", directory.path())
+        .env("BRIDGE_TEST_INVALID_TMP", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!directory.path().join("does-not-exist").exists());
+}
+
+#[test]
+fn old_worker_receives_only_the_followup_sync_command() {
     let fixture = r#"
 printf '{"kind":"event","message":{"version":1,"event":"ready","data":{"pid":%s}}}\n' "$$"
-IFS= read -r export
-/bin/sleep 0.4
-mkdir "$STATA_BRIDGE_GRAPH_ROOT/capture"
-file="$STATA_BRIDGE_GRAPH_ROOT/capture/late.svg"
-printf '<svg/>' > "$file"
-printf '{"kind":"response","message":{"version":1,"id":1,"type":"graph_export","data":{"artifact":{"path":"%s","managed":true,"graph":{"name":"late"},"format":"svg","mime_type":"image/svg+xml","size_bytes":6}}}}\n' "$file"
-IFS= read -r list
-test ! -e "$file" || exit 2
-printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"graph_list","data":{"graphs":[]}}}'
-IFS= read -r shutdown
-printf '%s\n' '{"kind":"response","message":{"version":1,"id":3,"type":"shutdown_accepted"}}'
+IFS= read -r request
+case "$request" in *'"method":"execute"'*) ;; *) exit 2 ;; esac
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":1,"type":"execution","data":{"task_id":1,"return_code":0,"output":"41"}}}'
+IFS= read -r request
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"shutdown_accepted"}}'
 "#;
     let worker = StataWorker::spawn_command(Command::new("/bin/sh").args(["-c", fixture])).unwrap();
-    let config = StataSessionConfig {
-        request_timeout: Duration::from_millis(100),
-        ..StataSessionConfig::default()
-    };
-    let mut stata = StataSession::with_config(worker, config).unwrap();
-    assert!(matches!(
-        stata.export_graph("late", GraphExportOptions::default()),
-        Err(StataError::Timeout("waiting for Stata graphics"))
-    ));
-    assert!(matches!(stata.execute("display 1"), Err(StataError::Busy)));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match stata.list_graphs() {
-            Err(StataError::Busy) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            result => {
-                assert!(result.unwrap().is_empty());
-                break;
-            }
-        }
-    }
+    let mut stata = StataSession::new(worker).unwrap();
+    assert!(!stata.supports_graphics());
+    rejects(stata.list_graphs(), "unsupported_graphics_protocol");
+    assert_eq!(run(&mut stata, "display 41"), "41");
     stata.shutdown().unwrap();
 }
 
-// Keep sample artifacts only when the caller requests a persistent directory.
-fn export_review_samples(stata: &mut StataSession, directory: &Path) {
-    run(
-        stata,
-        "scatter price mpg, name(auto, replace) title(1978 automobile data) subtitle(Price versus fuel economy)",
-    );
-    for format in [GraphFormat::Png, GraphFormat::Svg, GraphFormat::Pdf] {
-        let path = directory.join(format!("auto-price-mpg.{}", format.extension()));
-        let artifact = stata
-            .export_graph_to("auto", options(format, 960, 640), path)
-            .unwrap();
-        println!(
-            "{} ({} bytes)",
-            artifact.path.display(),
-            artifact.size_bytes
-        );
+#[test]
+fn corrupt_or_incomplete_graph_transfer_fails_the_session() {
+    let fixture = r#"
+printf '{"kind":"event","message":{"version":1,"graphics_protocol_version":1,"event":"ready","data":{"pid":%s}}}\n' "$$"
+IFS= read -r request
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":1,"type":"graphics","data":{"operation":"handle","handle":{"session_id":"fixture","generation":0,"name":"g1"}}}}'
+IFS= read -r request
+printf '%s\n' '{"kind":"event","message":{"version":1,"event":"graph_chunk","data":{"request_id":2,"sequence":0,"base64":"YWJj"}}}'
+if [ -n "$TEST_GRAPH_REPLY" ]; then printf '%s\n' "$TEST_GRAPH_REPLY"; fi
+"#;
+    let corrupt = json!({"kind":"response","message":{
+        "version":1,"id":2,"type":"graphics",
+        "data":{"operation":"binary","size":3,"sha256": vec![0u8;32]}
+    }})
+    .to_string();
+    for reply in ["", &corrupt] {
+        let worker = StataWorker::spawn_command(
+            Command::new("/bin/sh")
+                .args(["-c", fixture])
+                .env("TEST_GRAPH_REPLY", reply),
+        )
+        .unwrap();
+        let mut stata = StataSession::new(worker).unwrap();
+        let graph = stata.get_graph("g1").unwrap();
+        let result = stata.serialize_graph(&graph);
+        if reply.is_empty() {
+            assert!(
+                matches!(result, Err(StataError::WorkerExited)),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(StataError::Protocol(_))), "{result:?}");
+        }
     }
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn raw_graph_transfer_drains_alongside_worker_controls() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    use stata_bridge::protocol::{EventKind, GraphicsResult, WorkerMessage};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut worker = StataWorker::spawn_with_config(&config(directory.path())).unwrap();
+    let timeout = Duration::from_secs(15);
+    worker.wait_ready(timeout).unwrap();
+    let commands = [
+        "set graphics off",
+        "set obs 18000",
+        "generate x = mod(_n, 999)",
+        "generate y = mod(_n*137, 991)",
+        "scatter y x, name(large) nodraw",
+    ]
+    .into_iter();
+    for (index, command) in commands.enumerate() {
+        let id = index as u64 + 1;
+        worker
+            .send_request(
+                &Request {
+                    version: 1,
+                    id,
+                    method: RequestMethod::Execute {
+                        task_id: id,
+                        command: command.into(),
+                    },
+                },
+                timeout,
+            )
+            .unwrap();
+        assert!(matches!(
+            worker.receive_response(id, timeout).unwrap().result,
+            ResponseResult::Execution { return_code: 0, .. }
+        ));
+    }
+
+    worker
+        .send_request(
+            &Request {
+                version: 1,
+                id: 6,
+                method: RequestMethod::Graphics(json!({
+                    "graphics_protocol_version":1,"operation":"get","name":"large"
+                })),
+            },
+            timeout,
+        )
+        .unwrap();
+    let ResponseResult::Graphics(GraphicsResult::Handle { handle }) =
+        worker.receive_response(6, timeout).unwrap().result
+    else {
+        panic!("expected a native graph handle");
+    };
+    for (id, method) in [
+        (
+            7,
+            RequestMethod::Graphics(json!({
+                "graphics_protocol_version":1,"operation":"render","handle":handle,"format":"svg"
+            })),
+        ),
+        (8, RequestMethod::Interrupt { task_id: 7 }),
+        (9, RequestMethod::Shutdown),
+    ] {
+        worker
+            .send_request(
+                &Request {
+                    version: 1,
+                    id,
+                    method,
+                },
+                timeout,
+            )
+            .unwrap();
+    }
+    let mut bytes = Vec::new();
+    let mut chunks = 0;
+    let mut finished = false;
+    let mut shutdown = false;
+    let mut interrupt = false;
+    while let Some(message) = worker.receive_message(timeout).unwrap() {
+        match message {
+            WorkerMessage::Event(event) => {
+                if let EventKind::GraphChunk {
+                    request_id,
+                    sequence,
+                    base64,
+                } = event.event
+                {
+                    assert_eq!((request_id, sequence), (7, chunks));
+                    assert!(!finished);
+                    chunks += 1;
+                    bytes.extend(STANDARD.decode(base64).unwrap());
+                }
+            }
+            WorkerMessage::Response(response) => match (response.id, response.result) {
+                (7, ResponseResult::Graphics(GraphicsResult::Binary { size, sha256 })) => {
+                    assert_eq!(size, bytes.len());
+                    assert_eq!(sha256, <[u8; 32]>::from(Sha256::digest(&bytes)));
+                    finished = true;
+                }
+                (8, ResponseResult::Error { code, .. }) if code == "task_not_active" => {
+                    interrupt = true
+                }
+                (9, ResponseResult::ShutdownAccepted) => shutdown = true,
+                unexpected => panic!("unexpected response: {unexpected:?}"),
+            },
+        }
+    }
+    assert!(chunks > 1 && finished && shutdown && interrupt);
+    assert!(worker.wait_timeout(timeout).unwrap().success());
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 }

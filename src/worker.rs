@@ -7,7 +7,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::discovery::StataInstallation;
-use crate::graphics::GRAPH_ROOT_ENV;
 use crate::ipc::write_message;
 use crate::protocol::{
     Event, EventKind, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, PROTOCOL_VERSION, Request, RequestId,
@@ -20,8 +19,6 @@ pub struct StataWorker {
     sender: StataWorkerSender,
     receiver: Option<StataWorkerReceiver>,
     ready: Option<Event>,
-    graph_root: Option<tempfile::TempDir>,
-    graph_path: PathBuf,
 }
 
 /// The sending half of a worker connection, borrowed through [StataWorker::split_io].
@@ -108,11 +105,7 @@ impl StataWorker {
     ///
     /// This allows setting the child's environment and working directory.
     pub fn spawn_command(command: &mut Command) -> io::Result<Self> {
-        // The parent owns an outer directory so it can clean up a killed worker.
-        let graph_root = tempfile::Builder::new().prefix("stata-bridge-").tempdir()?;
-        let graph_path = graph_root.path().canonicalize()?;
         let mut child = command
-            .env(GRAPH_ROOT_ENV, &graph_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -128,8 +121,6 @@ impl StataWorker {
                 pending: VecDeque::new(),
             }),
             ready: None,
-            graph_root: Some(graph_root),
-            graph_path,
             child,
         };
         // The worker owns the process before pipe setup, so Drop reaps it
@@ -233,10 +224,6 @@ impl StataWorker {
             == Some(crate::protocol::STREAMING_PROTOCOL_VERSION)
     }
 
-    pub(crate) fn graph_root(&self) -> &Path {
-        &self.graph_path
-    }
-
     pub(crate) fn can_attach_session(&self) -> bool {
         !self.sender.used && self.sender.input.is_some()
     }
@@ -264,9 +251,7 @@ impl StataWorker {
     /// Use [Self::wait_timeout] when process exit needs a deadline.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.close_input();
-        let status = self.child.wait()?;
-        self.graph_root.take();
-        Ok(status)
+        self.child.wait()
     }
 
     /// Close the request pipe and wait up to the given timeout for process exit.
@@ -277,7 +262,6 @@ impl StataWorker {
         let deadline = Deadline::new(timeout);
         loop {
             if let Some(status) = self.child.try_wait()? {
-                self.graph_root.take();
                 return Ok(status);
             }
             thread::sleep(deadline.remaining()?.min(Duration::from_millis(10)));
@@ -291,14 +275,12 @@ impl StataWorker {
     pub fn terminate(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.child.try_wait()? {
             self.close_input();
-            self.graph_root.take();
             return Ok(status);
         }
         if let Err(error) = self.child.kill() {
             // The worker may have exited between try_wait and kill.
             let status = self.child.try_wait()?.ok_or(error)?;
             self.close_input();
-            self.graph_root.take();
             return Ok(status);
         }
         self.wait()
@@ -392,10 +374,29 @@ impl StataWorkerReceiver {
                     }) => (bytes + chunk.output.len(), count + 1),
                     _ => (bytes, count),
                 });
+        let mut graph_bytes: usize = self
+            .pending
+            .iter()
+            .filter_map(|message| match message {
+                WorkerMessage::Event(Event {
+                    event: EventKind::GraphChunk { base64, .. },
+                    ..
+                }) => Some(base64.len()),
+                _ => None,
+            })
+            .sum();
+        // One maximum-sized transfer plus per-chunk Base64 padding.
+        let graph_budget = crate::graphics::MAX_GRAPH_BYTES
+            .div_ceil(crate::protocol::GRAPH_CHUNK_BYTES)
+            * crate::protocol::GRAPH_CHUNK_BYTES.div_ceil(3)
+            * 4;
         let deadline = Deadline::new(timeout);
         loop {
             if output_bytes > MAX_STREAM_BYTES || output_chunks > MAX_STREAM_CHUNKS {
                 return Err(io::Error::other("pending streaming output limit reached"));
+            }
+            if graph_bytes > graph_budget {
+                return Err(io::Error::other("pending graphics output limit reached"));
             }
             let message = self.read_message(&deadline)?.ok_or_else(|| {
                 io::Error::new(
@@ -413,6 +414,13 @@ impl StataWorkerReceiver {
             {
                 output_bytes += chunk.output.len();
                 output_chunks += 1;
+            }
+            if let WorkerMessage::Event(Event {
+                event: EventKind::GraphChunk { base64, .. },
+                ..
+            }) = &message
+            {
+                graph_bytes = graph_bytes.saturating_add(base64.len());
             }
             self.pending.push_back(message);
             deadline.remaining()?;

@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery, StataEdition, StataInstallation};
-use stata_bridge::graphics::{GraphExportOptions, GraphFailure, GraphStore};
+use stata_bridge::graphics::{GraphFailure, GraphStore};
 use stata_bridge::ipc::read_message;
 use stata_bridge::protocol::*;
 use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
@@ -28,11 +30,7 @@ enum Operation {
         command: String,
         streaming: bool,
     },
-    ListGraphs,
-    ExportGraph {
-        name: String,
-        options: GraphExportOptions,
-    },
+    Graphics(GraphicsOperation),
 }
 
 #[derive(PartialEq, Eq)]
@@ -60,6 +58,7 @@ impl Connection {
                 version: PROTOCOL_VERSION,
                 streaming: None,
                 streaming_protocol_version: None,
+                graphics_protocol_version: None,
                 event,
             }),
             false,
@@ -110,10 +109,22 @@ fn control(
     execute: mpsc::SyncSender<Task>,
     interrupt: Result<StataInterruptHandle, String>,
     streaming_supported: bool,
+    graphics_supported: bool,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(input);
-    while let Some(request) = read_message::<_, Request>(&mut reader)? {
+    while let Some(value) = read_message::<_, serde_json::Value>(&mut reader)? {
         connection.outbox.wait_for_control_slot();
+        let id = value.get("id").and_then(serde_json::Value::as_u64);
+        let request: Request = match serde_json::from_value(value) {
+            Ok(request) => request,
+            Err(cause) => {
+                if let Some(id) = id {
+                    connection.respond(id, error("invalid_request", cause.to_string()));
+                    continue;
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidData, cause));
+            }
+        };
         let id = request.id;
         if request.version != PROTOCOL_VERSION {
             connection.respond(
@@ -182,22 +193,29 @@ fn control(
                     continue;
                 }
             }
-            method @ (RequestMethod::ListGraphs | RequestMethod::ExportGraph { .. }) => {
-                if tasks.active.is_some() {
+            RequestMethod::Graphics(params) => {
+                let request: GraphicsRequest = match serde_json::from_value(params) {
+                    Ok(request) => request,
+                    Err(cause) => {
+                        connection.respond(id, error("invalid_graphics_params", cause.to_string()));
+                        continue;
+                    }
+                };
+                if !graphics_supported
+                    || request.graphics_protocol_version != GRAPHICS_PROTOCOL_VERSION
+                {
+                    error(
+                        "unsupported_graphics_protocol",
+                        "Select the graphics version offered on Ready",
+                    )
+                } else if tasks.active.is_some() {
                     error("worker_busy", "A task is already running")
                 } else {
-                    let operation = match method {
-                        RequestMethod::ListGraphs => Operation::ListGraphs,
-                        RequestMethod::ExportGraph { name, options } => {
-                            Operation::ExportGraph { name, options }
-                        }
-                        _ => unreachable!("matched a graph method"),
-                    };
                     tasks.active = Some(Active::Graph);
                     execute
                         .try_send(Task {
                             request_id: id,
-                            operation,
+                            operation: Operation::Graphics(request.operation),
                         })
                         .map_err(io::Error::other)?;
                     continue;
@@ -231,6 +249,33 @@ fn control(
         connection.respond(id, result);
     }
     Ok(())
+}
+
+fn graphics_result(
+    connection: &Connection,
+    request_id: RequestId,
+    output: GraphicsOutput,
+) -> ResponseResult {
+    let result = match output {
+        GraphicsOutput::List { graphs } => GraphicsResult::List { graphs },
+        GraphicsOutput::Handle { handle } => GraphicsResult::Handle { handle },
+        GraphicsOutput::Properties { properties } => GraphicsResult::Properties { properties },
+        GraphicsOutput::Edited => GraphicsResult::Edited,
+        GraphicsOutput::Bytes(bytes) => {
+            for (sequence, bytes) in bytes.chunks(GRAPH_CHUNK_BYTES).enumerate() {
+                connection.event(EventKind::GraphChunk {
+                    request_id,
+                    sequence,
+                    base64: STANDARD.encode(bytes),
+                });
+            }
+            GraphicsResult::Binary {
+                size: bytes.len(),
+                sha256: Sha256::digest(&bytes).into(),
+            }
+        }
+    };
+    ResponseResult::Graphics(result)
 }
 
 fn graph_error(failure: GraphFailure) -> ResponseResult {
@@ -280,12 +325,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string());
 
     let streaming = runtime.supports_streaming();
+    // The pipe paths and native commands were verified on the same installed
+    // runtime used by the streaming capability check.
+    let mut session_id = [0; 16];
+    let graphics = streaming && getrandom::fill(&mut session_id).is_ok();
     let connection = Arc::new(Connection::default());
     connection.outbox.task(
         WorkerMessage::Event(Event {
             version: PROTOCOL_VERSION,
             streaming: Some(streaming),
             streaming_protocol_version: streaming.then_some(STREAMING_PROTOCOL_VERSION),
+            graphics_protocol_version: graphics.then_some(GRAPHICS_PROTOCOL_VERSION),
             event: EventKind::Ready {
                 pid: std::process::id(),
             },
@@ -318,10 +368,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (execute, commands) = mpsc::sync_channel(1);
     let control_thread = thread::Builder::new().name("stata-control".into()).spawn({
         let connection = Arc::clone(&connection);
-        move || control(&connection, input, execute, interrupt, streaming)
+        move || control(&connection, input, execute, interrupt, streaming, graphics)
     })?;
 
-    let mut graphs = GraphStore::default();
+    let mut graphs = GraphStore::new(format!("{:032x}", u128::from_be_bytes(session_id)));
     for task in commands {
         let result = match task.operation {
             Operation::Execute {
@@ -329,6 +379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 command,
                 streaming,
             } => {
+                graphs.invalidate();
                 let on_start = || {
                     connection.event(EventKind::TaskStarted { task_id: id });
                     Ok(())
@@ -378,13 +429,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            Operation::ListGraphs => unsafe { GraphStore::list(&mut runtime) }
-                .map(|graphs| ResponseResult::GraphList { graphs })
-                .unwrap_or_else(graph_error),
-            Operation::ExportGraph { name, options } => {
-                unsafe { graphs.export(&mut runtime, &name, options) }
-                    .map(|artifact| ResponseResult::GraphExport { artifact })
-                    .unwrap_or_else(graph_error)
+            Operation::Graphics(operation) => {
+                match unsafe { graphs.run(&mut runtime, operation) } {
+                    Ok(result) => graphics_result(&connection, task.request_id, result),
+                    Err(failure) => graph_error(failure),
+                }
             }
         };
 

@@ -18,8 +18,6 @@ pub enum StataError {
     Protocol(String),
     /// The operation exceeded its deadline.
     Timeout(&'static str),
-    /// A graph could not be saved to the caller's destination.
-    GraphFile(Arc<io::Error>),
     /// The session already has a runtime operation in progress.
     Busy,
     /// The worker exited or closed its connection unexpectedly.
@@ -56,7 +54,6 @@ impl fmt::Display for StataError {
             Self::Communication(error) => write!(f, "Stata worker communication failed: {error}"),
             Self::Protocol(message) => write!(f, "Stata protocol error: {message}"),
             Self::Timeout(operation) => write!(f, "timed out while {operation}"),
-            Self::GraphFile(error) => write!(f, "could not save Stata graph: {error}"),
             Self::Busy => f.write_str("a Stata task is already running"),
             Self::WorkerExited => {
                 f.write_str("Stata worker exited or closed its connection unexpectedly")
@@ -73,10 +70,9 @@ impl fmt::Display for StataError {
 impl Error for StataError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::WorkerStart(error)
-            | Self::Initialization(error)
-            | Self::Communication(error)
-            | Self::GraphFile(error) => Some(error.as_ref()),
+            Self::WorkerStart(error) | Self::Initialization(error) | Self::Communication(error) => {
+                Some(error.as_ref())
+            }
             _ => None,
         }
     }

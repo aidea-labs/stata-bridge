@@ -1,20 +1,25 @@
 //! High-level Rust API for a persistent Stata session.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use std::{fs, io};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::StataError;
-use crate::graphics::{GraphArtifact, GraphExportOptions, GraphInfo};
+use crate::graphics::{
+    GraphEdit, GraphFormat, GraphProperties, MAX_GRAPH_BYTES, NativeGraphData, NativeGraphHandle,
+    RenderedGraph,
+};
 use crate::protocol::{
-    EventKind, MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk, PROTOCOL_VERSION,
-    Request, RequestId, RequestMethod, ResponseResult, STREAMING_PROTOCOL_VERSION, TaskId,
-    WorkerMessage,
+    EventKind, GRAPH_CHUNK_BYTES, GRAPHICS_PROTOCOL_VERSION, GraphicsOperation, GraphicsRequest,
+    GraphicsResult, MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk,
+    PROTOCOL_VERSION, Request, RequestId, RequestMethod, ResponseResult,
+    STREAMING_PROTOCOL_VERSION, TaskId, WorkerMessage,
 };
 use crate::runtime::StataResult;
 use crate::worker::{StataWorker, StataWorkerConfig, StataWorkerReceiver, StataWorkerSender};
@@ -67,6 +72,7 @@ pub struct StataSession {
     config: StataSessionConfig,
     last_task: Option<StataTask>,
     streaming_protocol_version: Option<u32>,
+    graphics_protocol_version: Option<u32>,
 }
 
 /// A handle to one submitted Stata command.
@@ -121,10 +127,34 @@ enum ActiveOperation {
         output: Option<OutputDispatch>,
     },
     Graph {
-        reply: Completion<ResponseResult>,
-        export: bool,
-        expired: bool,
+        reply: Completion<GraphReply>,
+        kind: GraphReplyKind,
+        bytes: Vec<u8>,
+        next_sequence: usize,
     },
+}
+
+type GraphReply = (GraphicsResult, Arc<Vec<u8>>);
+
+enum GraphReplyKind {
+    List,
+    Handle,
+    Properties,
+    Edited,
+    Binary,
+}
+
+impl GraphReplyKind {
+    fn accepts(&self, result: &GraphicsResult) -> bool {
+        matches!(
+            (self, result),
+            (Self::List, GraphicsResult::List { .. })
+                | (Self::Handle, GraphicsResult::Handle { .. })
+                | (Self::Properties, GraphicsResult::Properties { .. })
+                | (Self::Edited, GraphicsResult::Edited)
+                | (Self::Binary, GraphicsResult::Binary { .. })
+        )
+    }
 }
 
 struct PendingControl {
@@ -151,7 +181,6 @@ struct State {
 // Serialize request writes and registration with response dispatch so a
 // fast reply cannot arrive before its task or control request is recorded.
 struct Shared {
-    graph_root: PathBuf,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -193,7 +222,6 @@ impl StataSession {
             .take_io()
             .map_err(|error| StataError::Initialization(error.into()))?;
         let shared = Arc::new(Shared {
-            graph_root: worker.graph_root().to_path_buf(),
             state: Mutex::new(State {
                 sender,
                 next_id: 1,
@@ -217,6 +245,7 @@ impl StataSession {
             config,
             last_task: None,
             streaming_protocol_version: ready.streaming_protocol_version,
+            graphics_protocol_version: ready.graphics_protocol_version,
         })
     }
 
@@ -345,60 +374,125 @@ impl StataSession {
         Ok(task)
     }
 
-    /// List the graphs currently in this session's Stata memory.
-    ///
-    /// Returns [StataError::Busy] while another operation is running.
-    pub fn list_graphs(&mut self) -> Result<Vec<GraphInfo>, StataError> {
-        match self.graph_request(RequestMethod::ListGraphs)? {
-            ResponseResult::GraphList { graphs } => Ok(graphs),
-            _ => unreachable!("graph reply was checked by the reader"),
-        }
+    /// Whether this Worker advertises a compatible native graphics protocol.
+    pub fn supports_graphics(&self) -> bool {
+        self.graphics_protocol_version == Some(GRAPHICS_PROTOCOL_VERSION)
     }
 
-    /// Export the named graph to a Bridge-managed local file.
-    ///
-    /// The file is valid until the worker exits, and callers may unlink it
-    /// sooner. Export can make this graph the current graph in Stata.
-    /// A timeout leaves the runtime busy until the operation finishes.
-    pub fn export_graph(
-        &mut self,
-        name: impl Into<String>,
-        options: GraphExportOptions,
-    ) -> Result<GraphArtifact, StataError> {
-        let method = RequestMethod::ExportGraph {
-            name: name.into(),
-            options,
+    /// List the current in-memory graphs and obtain handles for them.
+    pub fn list_graphs(&mut self) -> Result<Vec<NativeGraphHandle>, StataError> {
+        let (GraphicsResult::List { graphs }, _) =
+            self.graph_request(GraphicsOperation::List, GraphReplyKind::List)?
+        else {
+            unreachable!("graph reply was checked by the reader")
         };
-        match self.graph_request(method)? {
-            ResponseResult::GraphExport { artifact } => Ok(artifact),
-            _ => unreachable!("graph reply was checked by the reader"),
-        }
+        Ok(graphs)
     }
 
-    /// Export to a caller-owned path, resolved relative to the Rust host.
-    ///
-    /// The parent directory must exist outside the managed store.
-    /// The destination must not exist.
-    /// The file remains after shutdown. The options determine the file format.
-    pub fn export_graph_to(
+    /// Obtain a session-scoped handle for a case-sensitive graph name.
+    pub fn get_graph(&mut self, name: impl Into<String>) -> Result<NativeGraphHandle, StataError> {
+        let (GraphicsResult::Handle { handle }, _) = self.graph_request(
+            GraphicsOperation::Get { name: name.into() },
+            GraphReplyKind::Handle,
+        )?
+        else {
+            unreachable!("graph reply was checked by the reader")
+        };
+        Ok(handle)
+    }
+
+    /// Read supported properties of the existing native graph.
+    pub fn inspect_graph(
         &mut self,
-        name: impl Into<String>,
-        options: GraphExportOptions,
-        destination: impl AsRef<Path>,
-    ) -> Result<GraphArtifact, StataError> {
-        self.export_graph(name, options)?
-            .persist(destination.as_ref(), &self.shared.graph_root)
-            .map_err(|error| StataError::GraphFile(error.into()))
+        handle: &NativeGraphHandle,
+    ) -> Result<GraphProperties, StataError> {
+        let (GraphicsResult::Properties { properties }, _) = self.graph_request(
+            GraphicsOperation::Inspect {
+                handle: handle.clone(),
+            },
+            GraphReplyKind::Properties,
+        )?
+        else {
+            unreachable!("graph reply was checked by the reader")
+        };
+        Ok(properties)
     }
 
-    fn graph_request(&mut self, method: RequestMethod) -> Result<ResponseResult, StataError> {
+    /// Apply a supported edit and redraw the same native graph.
+    pub fn edit_graph(
+        &mut self,
+        handle: &NativeGraphHandle,
+        edit: GraphEdit,
+    ) -> Result<(), StataError> {
+        self.graph_request(
+            GraphicsOperation::Edit {
+                handle: handle.clone(),
+                edit,
+            },
+            GraphReplyKind::Edited,
+        )?;
+        Ok(())
+    }
+
+    /// Serialize the existing graph as Live GPH in memory.
+    pub fn serialize_graph(
+        &mut self,
+        handle: &NativeGraphHandle,
+    ) -> Result<NativeGraphData, StataError> {
+        let (_, bytes) = self.graph_request(
+            GraphicsOperation::Serialize {
+                handle: handle.clone(),
+            },
+            GraphReplyKind::Binary,
+        )?;
+        Ok(NativeGraphData {
+            bytes: Arc::unwrap_or_clone(bytes),
+        })
+    }
+
+    /// Return the native SVG or PDF rendering in memory.
+    pub fn render_graph(
+        &mut self,
+        handle: &NativeGraphHandle,
+        format: GraphFormat,
+    ) -> Result<RenderedGraph, StataError> {
+        let (_, bytes) = self.graph_request(
+            GraphicsOperation::Render {
+                handle: handle.clone(),
+                format,
+            },
+            GraphReplyKind::Binary,
+        )?;
+        Ok(RenderedGraph {
+            format,
+            bytes: Arc::unwrap_or_clone(bytes),
+        })
+    }
+
+    fn graph_request(
+        &mut self,
+        operation: GraphicsOperation,
+        kind: GraphReplyKind,
+    ) -> Result<GraphReply, StataError> {
         if self.worker.is_none() {
             return Err(StataError::Closed);
         }
+        if !self.supports_graphics() {
+            return Err(StataError::WorkerRejected {
+                code: "unsupported_graphics_protocol".into(),
+                message: "Worker did not advertise a compatible native graphics version".into(),
+            });
+        }
         let start = Instant::now();
         let timeout = self.config.request_timeout;
-        let export = matches!(method, RequestMethod::ExportGraph { .. });
         let reply = Arc::new(OnceLock::new());
+        let method = RequestMethod::Graphics(
+            serde_json::to_value(GraphicsRequest {
+                graphics_protocol_version: GRAPHICS_PROTOCOL_VERSION,
+                operation,
+            })
+            .map_err(|error| StataError::Protocol(error.to_string()))?,
+        );
         {
             let mut state = self.shared.lock();
             state.ensure_open()?;
@@ -412,26 +506,17 @@ impl StataSession {
                 id,
                 operation: ActiveOperation::Graph {
                     reply: Arc::clone(&reply),
-                    export,
-                    expired: false,
+                    kind,
+                    bytes: Vec::new(),
+                    next_sequence: 0,
                 },
             });
         }
-        let operation = "waiting for Stata graphics";
-        self.shared.wait(start, timeout, operation, |state| {
-            if let Some(result) = reply.get() {
-                return Some(result.clone());
-            }
-            if remaining(start, timeout).is_zero()
-                && let Some(ActiveTask {
-                    operation: ActiveOperation::Graph { expired, .. },
-                    ..
-                }) = &mut state.active
-            {
-                *expired = true;
-            }
-            None
-        })
+        // The reader continues to drain an admitted operation after a caller times out.
+        self.shared
+            .wait(start, timeout, "waiting for Stata graphics", |_| {
+                reply.get().cloned()
+            })
     }
 
     /// Retrieve the most recently submitted task, even after it finishes.
@@ -817,6 +902,43 @@ impl Shared {
                     }
                     output.ended = true;
                 }
+                EventKind::GraphChunk {
+                    request_id,
+                    sequence,
+                    base64,
+                } => {
+                    let Some(ActiveTask {
+                        id,
+                        operation:
+                            ActiveOperation::Graph {
+                                kind: GraphReplyKind::Binary,
+                                bytes,
+                                next_sequence,
+                                ..
+                            },
+                    }) = state.active.as_mut()
+                    else {
+                        return Err(invalid_reply(request_id, "graphics chunk"));
+                    };
+                    if *id != request_id
+                        || sequence != *next_sequence
+                        || base64.len() > GRAPH_CHUNK_BYTES.div_ceil(3) * 4
+                    {
+                        return Err(invalid_reply(request_id, "graphics chunk"));
+                    }
+                    let chunk = STANDARD
+                        .decode(base64)
+                        .map_err(|_| invalid_reply(request_id, "graphics chunk encoding"))?;
+                    if chunk.is_empty()
+                        || chunk.len() > GRAPH_CHUNK_BYTES
+                        || bytes.len() % GRAPH_CHUNK_BYTES != 0
+                        || chunk.len() > MAX_GRAPH_BYTES - bytes.len()
+                    {
+                        return Err(invalid_reply(request_id, "graphics chunk size"));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                    *next_sequence += 1;
+                }
                 EventKind::Ready { .. } => {
                     return Err(StataError::Protocol("duplicate Ready event".into()));
                 }
@@ -826,8 +948,8 @@ impl Shared {
                 if state.active.as_ref().is_some_and(|active| active.id == id) {
                     // Keep the operation registered if the reply is invalid so
                     // the reader can still wake its waiter with the protocol error.
-                    let active = state.active.as_ref().unwrap();
-                    match &active.operation {
+                    let active = state.active.as_mut().unwrap();
+                    match &mut active.operation {
                         ActiveOperation::Execute { result, output, .. } => {
                             let execution = match response.result {
                                 ResponseResult::Execution {
@@ -865,28 +987,18 @@ impl Shared {
                             let _ = result.set(execution);
                         }
                         ActiveOperation::Graph {
-                            reply,
-                            export,
-                            expired,
+                            reply, kind, bytes, ..
                         } => {
                             let graph_result = match response.result {
-                                result @ ResponseResult::GraphList { .. } if !export => Ok(result),
-                                ResponseResult::GraphExport { artifact } if *export => {
-                                    let path = &artifact.path;
-                                    if !artifact.managed
-                                        || !path.starts_with(&self.graph_root)
-                                        || path.parent().and_then(Path::parent)
-                                            != Some(&self.graph_root)
-                                        || path
-                                            .components()
-                                            .any(|part| part == std::path::Component::ParentDir)
+                                ResponseResult::Graphics(result) if kind.accepts(&result) => {
+                                    if let GraphicsResult::Binary { size, sha256 } = &result
+                                        && (*size == 0
+                                            || *size != bytes.len()
+                                            || *sha256 != <[u8; 32]>::from(Sha256::digest(&*bytes)))
                                     {
-                                        return Err(invalid_reply(id, "graph artifact"));
+                                        return Err(invalid_reply(id, "graphics payload"));
                                     }
-                                    if *expired {
-                                        let _ = fs::remove_file(path);
-                                    }
-                                    Ok(ResponseResult::GraphExport { artifact })
+                                    Ok((result, Arc::new(std::mem::take(bytes))))
                                 }
                                 ResponseResult::Error { code, message } => {
                                     Err(StataError::WorkerRejected { code, message })

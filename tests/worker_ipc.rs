@@ -152,17 +152,14 @@ display "long-task completed"
         },
     );
     assert_error(result(&mut worker, 6), "worker_busy");
-    send(&mut worker, 20, RequestMethod::ListGraphs);
-    assert_error(result(&mut worker, 20), "worker_busy");
     send(
         &mut worker,
-        21,
-        RequestMethod::ExportGraph {
-            name: "g1".into(),
-            options: Default::default(),
-        },
+        20,
+        RequestMethod::Graphics(serde_json::json!({
+            "graphics_protocol_version": 1, "operation": "list"
+        })),
     );
-    assert_error(result(&mut worker, 21), "worker_busy");
+    assert_error(result(&mut worker, 20), "worker_busy");
 
     let response = thread::scope(|scope| {
         let (sender, receiver) = worker.split_io();

@@ -97,82 +97,79 @@ strings.
 
 ## Native graphics
 
-A `StataSession` can list named graphs in memory and export a snapshot on demand.
-Stata does the rendering, including in a Worker without a graph window. PNG,
-SVG, and PDF are verified on macOS ARM64 with StataNow MP 19.5.015. The installed
-runtime determines format availability, and a rejected export reports Stata's
-return code and output.
+Use a session-scoped handle to inspect and edit a named graph, copy out the
+editable Live GPH, or render an SVG or PDF preview in memory. Graphics is
+enabled for the verified macOS ARM64 StataNow MP 19.5.015 runtime.
+Check `session.supports_graphics()` before exposing the feature in a UI.
 
 ```rust
-use stata_bridge::{GraphExportOptions, GraphFormat, StataError, StataSession};
+use stata_bridge::{GraphEdit, GraphFormat, MarkerColor, StataError, StataSession};
 
-fn export(session: &mut StataSession) -> Result<(), StataError> {
+fn preview(session: &mut StataSession) -> Result<Vec<u8>, StataError> {
     for command in ["sysuse auto, clear", "scatter price mpg, name(g1, replace)"] {
         let result = session.execute(command)?;
         assert_eq!(result.return_code, 0, "{}", result.output);
     }
-    let graphs = session.list_graphs()?;
-    let options = GraphExportOptions {
-        format: GraphFormat::Png,
-        width: Some(960),
-        height: Some(640),
-    };
-    let artifact = session.export_graph_to("g1", options, "price-mpg.png")?;
-    println!("{graphs:?} → {}", artifact.path.display());
-    Ok(())
+    let graph = session.get_graph("g1")?;
+    let properties = session.inspect_graph(&graph)?;
+    println!("Graph family: {}", properties.family);
+    session.edit_graph(&graph, GraphEdit::SetTitle("Price and fuel economy".into()))?;
+    session.edit_graph(&graph, GraphEdit::SetFirstPlotMarkerColor(MarkerColor::Red))?;
+    let native = session.serialize_graph(&graph)?;
+    assert!(!native.bytes.is_empty());
+    Ok(session.render_graph(&graph, GraphFormat::Svg)?.bytes)
 }
 ```
 
-A graph's case-sensitive name identifies it within the session. Stata assigns
-the name `Graph` if the plotting command omits a name. Use Stata's
-`name(g1, replace)` to replace a graph and `graph drop g1` to delete it.
-Previously exported snapshots are independent of these operations. The Bridge
-uses `graph dir, memory` and its stored result `r(list)`, then
-`graph display` and `graph export` for native rendering. Export can make
-the selected graph current in Stata. Listing and exporting preserve the user's
-`r()` results. They share the execution slot with user commands and can return
-`Busy`. An export timeout keeps the slot busy until Stata returns.
+A handle identifies a Worker session, command generation and case-sensitive
+graph name. It remains valid through Graphics calls. Reacquire handles after
+any synchronous or streaming Stata command, which may replace, rename or
+delete a graph. The Worker rejects stale handles and handles from another
+session. Inspection exposes the graph family and first title line. Editing
+supports a single line of plain title text and a named marker fill for the
+first plot in the first twoway plot region. The verified marker-edit target
+is a scatterplot. The rest of the Graph Editor property tree is outside the
+MVP.
 
-Exports accept optional pixel dimensions. PDF interprets these at 96 pixels
-per inch. Each requested dimension is limited to 8192 and the runtime may
-apply additional format-specific constraints.
+Stata writes Live GPH, SVG and PDF through an anonymous pipe. Clients get
+bytes and may save them themselves. Graphics commands run in the same
+execution slot as ordinary commands. A busy session rejects additional work.
+An admitted Graphics operation continues draining after a caller timeout.
+Task interrupts apply to ordinary and streaming Stata commands. Shutdown
+drains the admitted Graphics operation under the existing worker deadline.
 
-`export_graph` returns a managed local file, which callers can unlink after
-reading. The Worker clears managed exports at orderly exit. The Rust host
-also cleans its Worker directory when it reaps a killed Worker.
-`export_graph_to` publishes a caller-owned copy that survives exit. The path
-is relative to the host. Its parent must exist outside the managed store,
-and existing files are protected from replacement. Completed exports are limited to 16 MiB each and
-managed storage is limited to 128 files and 128 MiB per Worker. Stata can
-temporarily write more while rendering. Exports above the limit are discarded.
+Preview and edit can make the target the current Stata graph. The native
+`graph save` serializer also sets the saved graph's filename and clears its
+dirty flag in Stata. Live GPH includes plotted data and is distinct from
+rendered previews. There is no fileless restore API or native PNG/JPEG output
+in this version. See the [native communication research](docs/native-graphics-communication.md).
 
-### JSON Lines
+### Graphics protocol
 
-Protocol version 1 adds `list_graphs` and `export_graph` requests. They reply
-with `graph_list` and `graph_export` respectively, or an `error`.
+The worker advertises optional `message.graphics_protocol_version: 1` on
+Ready. API clients check that field before sending a Graphics request. The
+global JSON Lines version and the Streaming protocol remain at version 1.
 
 ```jsonl
-{"version":1,"id":1,"method":"list_graphs"}
-{"version":1,"id":2,"method":"export_graph","params":{"name":"g1","options":{"format":"svg","width":960}}}
+{"version":1,"id":1,"method":"graphics","params":{"graphics_protocol_version":1,"operation":"list"}}
+{"version":1,"id":2,"method":"graphics","params":{"graphics_protocol_version":1,"operation":"get","name":"g1"}}
 ```
 
-`graph_list` carries `data.graphs` with a `name` per entry. `graph_export`
-carries `data.artifact` with `graph.name`, `format`, `mime_type`,
-`size_bytes`, `path` and `managed`. Clients read the absolute path on the
-same filesystem, then can copy or unlink the file. Direct Worker launchers
-that need cleanup after a forced kill can set `STATA_BRIDGE_GRAPH_ROOT` to a
-private existing absolute directory they own and remove it after reaping the
-process. Clients should use matching Worker and SDK builds for graph requests.
+The final response has type `graphics` (or `error`). The `data.operation`
+discriminator is `list`, `handle`, `properties`, `edited` or `binary`.
+Send a returned handle back unchanged for `inspect`, `edit`, `serialize`
+or `render`. Render takes a `format` of `svg` or `pdf`. The `edit` field
+takes a tagged operation such as `{"type":"set_title","value":"New title"}`.
 
-The API does not attribute graph changes to an execution task. A name
-comparison cannot detect same-name replacements. PyStata's internal
-`_gr_list` tracking reports names from a capture interval and can retain a
-name after deletion or report a redisplay. This Bridge queries live graphs
-explicitly and uses its existing Stata execution interface.
-
-[Stata graph directory](https://www.stata.com/manuals/g-2graphdir.pdf) ·
-[Stata graph export](https://www.stata.com/manuals/g-2graphexport.pdf) ·
-[PyStata graphics configuration](https://www.stata.com/python/pystata19/config.html)
+Binary replies stream `graph_chunk` events carrying `request_id`,
+zero-based `sequence` and `base64`. The final response reports decoded
+`size` and a 32-byte SHA-256 array. The Host enforces the request ID,
+sequence, decoded size and checksum before returning bytes. The decoded
+limit is 16 MiB with chunks up to 32 KiB. The Worker drains oversized
+native output without retaining it, then returns `graph_too_large`.
+Raw clients should drain the connection while a graphics transfer is
+active. Control replies can appear between frames. An interrupted pipe or
+lost Worker invalidates an incomplete result.
 
 ## License
 

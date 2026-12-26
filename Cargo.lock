@@ -303,7 +303,9 @@ dependencies = [
 name = "stata-bridge"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "dotenvy",
+ "getrandom",
  "libc",
  "libloading",
  "plist",

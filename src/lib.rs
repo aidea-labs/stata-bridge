@@ -24,7 +24,10 @@ pub mod error;
 pub mod graphics;
 
 pub use error::StataError;
-pub use graphics::{GraphArtifact, GraphExportOptions, GraphFormat, GraphInfo};
+pub use graphics::{
+    GraphEdit, GraphFormat, GraphProperties, MarkerColor, NativeGraphData, NativeGraphHandle,
+    RenderedGraph,
+};
 pub use protocol::OutputChunk;
 pub use runtime::StataResult;
 pub use session::{StataOutput, StataSession, StataSessionConfig, StataTask};
