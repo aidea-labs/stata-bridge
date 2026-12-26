@@ -77,15 +77,16 @@ fn unsupported(feature: &str) -> io::Error {
 }
 
 /// Apply the requested isolation before initializing the bundled worker.
+/// Returns whether the worker is sandboxed.
 ///
 /// # Safety
 /// Call only in the single-threaded startup of the dedicated worker process.
 /// This may close inherited file descriptors and permanently restrict the
 /// calling process.
 #[doc(hidden)]
-pub unsafe fn enter_worker_sandbox() -> io::Result<()> {
+pub unsafe fn enter_worker_sandbox() -> io::Result<bool> {
     if std::env::args_os().nth(1).as_deref() != Some(SANDBOX_BOOTSTRAP_ARG.as_ref()) {
-        return Ok(());
+        return Ok(false);
     }
     let settings = std::env::var_os(BOOTSTRAP_ENV).ok_or_else(|| {
         io::Error::new(
@@ -110,5 +111,5 @@ pub unsafe fn enter_worker_sandbox() -> io::Result<()> {
         },
     };
     write_message(&mut io::stdout().lock(), &startup)?;
-    result
+    result.map(|()| true)
 }

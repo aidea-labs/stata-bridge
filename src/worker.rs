@@ -7,9 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::discovery::StataInstallation;
-use crate::ipc::write_message;
+use crate::ipc::{append_frame, decode_frame, end_of_input, write_message};
 use crate::protocol::{
-    Event, EventKind, PROTOCOL_VERSION, Request, RequestId, Response, WorkerMessage,
+    Event, EventKind, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, PROTOCOL_VERSION, Request, RequestId,
+    Response, WorkerMessage,
 };
 use crate::sandbox::{self, SandboxPolicy, SandboxStartup, SandboxedWorkerConfig};
 
@@ -32,6 +33,7 @@ pub struct StataWorkerSender {
 pub struct StataWorkerReceiver {
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    oversized: bool,
     pending: VecDeque<WorkerMessage>,
 }
 
@@ -168,6 +170,7 @@ impl StataWorker {
             receiver: Some(StataWorkerReceiver {
                 output: BufReader::new(child.stdout.take().expect("piped worker stdout")),
                 partial: Vec::new(),
+                oversized: false,
                 pending: VecDeque::new(),
             }),
             ready: None,
@@ -225,6 +228,8 @@ impl StataWorker {
     }
 
     /// Wait for the response to a particular request, preserving other messages.
+    /// Drain streaming events with [Self::receive_message] when this reports
+    /// that the pending output limit has been reached.
     pub fn receive_response(&mut self, id: RequestId, timeout: Duration) -> io::Result<Response> {
         self.split_io().1.receive_response(id, timeout)
     }
@@ -261,6 +266,16 @@ impl StataWorker {
         }
         self.ready = Some(event.clone());
         Ok(())
+    }
+
+    /// Whether the worker advertised a compatible streaming protocol in Ready.
+    ///
+    /// Call [Self::wait_ready] first.
+    pub fn supports_streaming(&self) -> bool {
+        self.ready
+            .as_ref()
+            .and_then(|event| event.streaming_protocol_version)
+            == Some(crate::protocol::STREAMING_PROTOCOL_VERSION)
     }
 
     pub(crate) fn can_attach_session(&self) -> bool {
@@ -387,6 +402,8 @@ impl StataWorkerReceiver {
 
     /// Wait for the response to a request, leaving other responses and events
     /// available for later calls. EOF before the response is an error.
+    /// Use [Self::receive_message] to drain output if the pending stream limit
+    /// is reached, then retry waiting for the response.
     pub fn receive_response(&mut self, id: RequestId, timeout: Duration) -> io::Result<Response> {
         let message = self.receive_matching(
             timeout,
@@ -406,8 +423,40 @@ impl StataWorkerReceiver {
         if let Some(index) = self.pending.iter().position(&matches) {
             return Ok(self.pending.remove(index).expect("pending message index"));
         }
+        let (mut output_bytes, mut output_chunks) =
+            self.pending
+                .iter()
+                .fold((0, 0), |(bytes, count), message| match message {
+                    WorkerMessage::Event(Event {
+                        event: EventKind::OutputChunk(chunk),
+                        ..
+                    }) => (bytes + chunk.output.len(), count + 1),
+                    _ => (bytes, count),
+                });
+        let mut graph_bytes: usize = self
+            .pending
+            .iter()
+            .filter_map(|message| match message {
+                WorkerMessage::Event(Event {
+                    event: EventKind::GraphChunk { base64, .. },
+                    ..
+                }) => Some(base64.len()),
+                _ => None,
+            })
+            .sum();
+        // One maximum-sized transfer plus per-chunk Base64 padding.
+        let graph_budget = crate::graphics::MAX_GRAPH_BYTES
+            .div_ceil(crate::protocol::GRAPH_CHUNK_BYTES)
+            * crate::protocol::GRAPH_CHUNK_BYTES.div_ceil(3)
+            * 4;
         let deadline = Deadline::new(timeout);
         loop {
+            if output_bytes > MAX_STREAM_BYTES || output_chunks > MAX_STREAM_CHUNKS {
+                return Err(io::Error::other("pending streaming output limit reached"));
+            }
+            if graph_bytes > graph_budget {
+                return Err(io::Error::other("pending graphics output limit reached"));
+            }
             let message = self.read_message(&deadline)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -416,6 +465,21 @@ impl StataWorkerReceiver {
             })?;
             if matches(&message) {
                 return Ok(message);
+            }
+            if let WorkerMessage::Event(Event {
+                event: EventKind::OutputChunk(chunk),
+                ..
+            }) = &message
+            {
+                output_bytes += chunk.output.len();
+                output_chunks += 1;
+            }
+            if let WorkerMessage::Event(Event {
+                event: EventKind::GraphChunk { base64, .. },
+                ..
+            }) = &message
+            {
+                graph_bytes = graph_bytes.saturating_add(base64.len());
             }
             self.pending.push_back(message);
             deadline.remaining()?;
@@ -443,6 +507,12 @@ impl StataWorkerReceiver {
         &mut self,
         deadline: &Deadline,
     ) -> io::Result<Option<T>> {
+        if self.oversized {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "worker connection exceeded the IPC frame limit",
+            ));
+        }
         let fd = self.output.get_ref().as_raw_fd();
         loop {
             let data = match self.output.fill_buf() {
@@ -458,32 +528,31 @@ impl StataWorkerReceiver {
                 Err(error) => return Err(error),
             };
             if data.is_empty() {
-                if self.partial.is_empty() {
-                    return Ok(None);
-                }
+                let result = end_of_input(&self.partial);
                 self.partial.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "worker stdout closed mid-message",
-                ));
+                return result;
             }
-            let newline = data.iter().position(|byte| *byte == b'\n');
-            let count = newline.map_or(data.len(), |index| index + 1);
-            self.partial.extend_from_slice(&data[..count]);
+            let (count, complete) = match append_frame(&mut self.partial, data) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    self.partial = Vec::new();
+                    self.oversized = true;
+                    return Err(error);
+                }
+            };
             self.output.consume(count);
-            if newline.is_some() {
-                let result = serde_json::from_slice(&self.partial);
+            if complete {
+                let result = decode_frame(&self.partial);
                 self.partial.clear();
-                return result
-                    .map(Some)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+                return result.map(Some);
             }
             deadline.remaining()?;
         }
     }
 }
 
-fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
+#[doc(hidden)]
+pub fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
     let fd = pipe.as_raw_fd();
     // Only the parent's end of each pipe is configured here.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -539,13 +608,30 @@ impl Deadline {
     }
 }
 
-struct TimedWriter<'a> {
-    pipe: &'a mut ChildStdin,
+/// Write a worker message to an already configured nonblocking pipe.
+#[doc(hidden)]
+pub fn write_worker_message(
+    pipe: &mut (impl Write + AsRawFd),
+    message: &WorkerMessage,
+    timeout: Duration,
+) -> io::Result<()> {
+    write_message(
+        &mut TimedWriter {
+            pipe,
+            deadline: Deadline::new(timeout),
+            started: false,
+        },
+        message,
+    )
+}
+
+struct TimedWriter<'a, W> {
+    pipe: &'a mut W,
     deadline: Deadline,
     started: bool,
 }
 
-impl Write for TimedWriter<'_> {
+impl<W: Write + AsRawFd> Write for TimedWriter<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         loop {
             self.deadline.remaining()?;

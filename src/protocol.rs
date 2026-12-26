@@ -1,7 +1,18 @@
 use serde::{Deserialize, Serialize};
 
+use crate::graphics::{GraphEdit, GraphFormat, GraphProperties, NativeGraphHandle};
+
 /// Current IPC protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Version of the negotiated streaming protocol with an explicit OutputEnd.
+pub const STREAMING_PROTOCOL_VERSION: u32 = 1;
+
+/// Version of the negotiated fileless graphics protocol.
+pub const GRAPHICS_PROTOCOL_VERSION: u32 = 2;
+
+#[doc(hidden)]
+pub const GRAPH_CHUNK_BYTES: usize = 32 * 1024;
 
 /// Unique identifier of a request within a worker connection.
 pub type RequestId = u64;
@@ -24,10 +35,91 @@ pub struct Request {
 #[serde(tag = "method", content = "params")]
 #[serde(rename_all = "snake_case")]
 pub enum RequestMethod {
-    Execute { task_id: TaskId, command: String },
-    Interrupt { task_id: TaskId },
+    Execute {
+        task_id: TaskId,
+        command: String,
+    },
+    /// Opt in to output chunks and a stream terminator before the Execution reply.
+    ExecuteStreaming {
+        task_id: TaskId,
+        command: String,
+        /// Required for execution. Missing versions are decoded so the worker
+        /// can reject legacy streaming requests without closing the connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        streaming_protocol_version: Option<u32>,
+    },
+    Interrupt {
+        task_id: TaskId,
+    },
     Shutdown,
     Ping,
+    /// Validate graphics parameters after recovering the outer request ID.
+    Graphics(serde_json::Value),
+}
+
+/// Parameters for a negotiated fileless graphics request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphicsRequest {
+    pub graphics_protocol_version: u32,
+    #[serde(flatten)]
+    pub operation: GraphicsOperation,
+}
+
+/// Operations on graphs in the current Worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GraphicsOperation {
+    List {},
+    Get {
+        name: String,
+    },
+    Inspect {
+        handle: NativeGraphHandle,
+    },
+    Edit {
+        handle: NativeGraphHandle,
+        edit: GraphEdit,
+    },
+    Serialize {
+        handle: NativeGraphHandle,
+    },
+    Render {
+        handle: NativeGraphHandle,
+        format: GraphFormat,
+    },
+}
+
+impl GraphicsOperation {
+    pub(crate) fn handle(&self) -> Option<&NativeGraphHandle> {
+        match self {
+            Self::List {} | Self::Get { .. } => None,
+            Self::Inspect { handle }
+            | Self::Edit { handle, .. }
+            | Self::Serialize { handle }
+            | Self::Render { handle, .. } => Some(handle),
+        }
+    }
+}
+
+/// Final result of a graphics request. Binary data precedes the final response
+/// in request-scoped GraphChunk events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum GraphicsResult {
+    List { graphs: Vec<NativeGraphHandle> },
+    Handle { handle: NativeGraphHandle },
+    Properties { properties: GraphProperties },
+    Edited,
+    Binary { size: usize, sha256: [u8; 32] },
+}
+
+#[doc(hidden)]
+pub enum GraphicsOutput {
+    List { graphs: Vec<NativeGraphHandle> },
+    Handle { handle: NativeGraphHandle },
+    Properties { properties: GraphProperties },
+    Edited,
+    Bytes(Vec<u8>),
 }
 
 /// Response sent from the worker to the host.
@@ -55,6 +147,7 @@ pub enum ResponseResult {
         task_id: TaskId,
     },
     Pong,
+    Graphics(GraphicsResult),
     /// The worker stopped accepting requests and will finish any admitted task.
     ShutdownAccepted,
     Error {
@@ -67,6 +160,20 @@ pub enum ResponseResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub version: u32,
+
+    /// Legacy indication of native streaming capability. This does not select
+    /// a streaming protocol version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+
+    /// Streaming protocol offered on Ready. A missing version is incompatible
+    /// with negotiated streaming, even if the legacy flag is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_protocol_version: Option<u32>,
+
+    /// Fileless graphics version offered on Ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics_protocol_version: Option<u32>,
 
     #[serde(flatten)]
     pub event: EventKind,
@@ -84,6 +191,28 @@ pub enum EventKind {
     TaskStarted {
         task_id: TaskId,
     },
+    /// Incremental command output, sequenced from zero within each task.
+    OutputChunk(OutputChunk),
+    /// One bounded Base64 segment of a graphics response.
+    GraphChunk {
+        request_id: RequestId,
+        sequence: usize,
+        base64: String,
+    },
+    /// Terminates the binary data for this request before its final response.
+    GraphEnd {
+        request_id: RequestId,
+        next_sequence: usize,
+        size: usize,
+        sha256: [u8; 32],
+    },
+    /// All output for this task has been captured. A successful capture sends
+    /// this event before its Execution response, even when it emitted no chunks.
+    OutputEnd {
+        task_id: TaskId,
+        /// Number of emitted chunks, or the next sequence if there were more.
+        next_sequence: u64,
+    },
 }
 
 /// Message sent from the worker to the host.
@@ -94,3 +223,15 @@ pub enum WorkerMessage {
     Response(Response),
     Event(Event),
 }
+
+/// One UTF-8 segment of a streaming command's output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputChunk {
+    pub task_id: TaskId,
+    pub sequence: u64,
+    pub output: String,
+}
+
+pub(crate) const MAX_CHUNK_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_STREAM_CHUNKS: u64 = 65_536;

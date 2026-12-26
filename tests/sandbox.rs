@@ -535,3 +535,26 @@ fn invalid_seatbelt_profile_aborts_before_worker_ready() {
     assert_eq!(startup["sandbox_startup"], "failed");
     assert!(startup["message"].as_str().unwrap().contains("Seatbelt"));
 }
+
+#[test]
+#[ignore = "requires STATA_APP_PATH and a licensed Stata installation"]
+fn sandboxed_session_supports_streaming_without_native_graphics() {
+    let policy = SandboxPolicy::builder().build().unwrap();
+    let worker = spawn(worker_config(), policy).unwrap();
+    let mut session = StataSession::new(worker).unwrap();
+    assert!(session.supports_streaming());
+    let (task, mut output) = session.execute_streaming("display 12345678").unwrap();
+    let mut streamed = String::new();
+    while let Some(chunk) = output.next_chunk().unwrap() {
+        streamed.push_str(&chunk.output);
+    }
+    assert_eq!(task.wait().unwrap().return_code, 0);
+    assert_eq!(streamed.trim(), "12345678");
+
+    assert!(!session.supports_graphics());
+    assert!(matches!(
+        session.list_graphs(),
+        Err(StataError::WorkerRejected { code, .. }) if code == "unsupported_graphics_protocol"
+    ));
+    session.shutdown().unwrap();
+}

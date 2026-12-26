@@ -1,51 +1,81 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery, StataEdition, StataInstallation};
-use stata_bridge::ipc::{read_message, write_message};
+use stata_bridge::graphics::{GraphFailure, GraphStore};
+use stata_bridge::ipc::read_message;
 use stata_bridge::protocol::*;
 use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
+use stata_bridge::worker::{set_nonblocking, write_worker_message};
+
+#[path = "stata-worker/outbox.rs"]
+mod outbox;
+use outbox::Outbox;
 
 struct Task {
     request_id: RequestId,
-    id: TaskId,
-    command: String,
+    operation: Operation,
+}
+
+enum Operation {
+    Execute {
+        id: TaskId,
+        command: String,
+        streaming: bool,
+    },
+    Graphics(GraphicsOperation),
+}
+
+#[derive(PartialEq, Eq)]
+enum Active {
+    Execute(TaskId),
+    Graph,
 }
 
 #[derive(Default)]
 struct Tasks {
-    active: Option<TaskId>,
+    active: Option<Active>,
     used: HashSet<TaskId>,
 }
 
+#[derive(Default)]
 struct Connection {
     tasks: Mutex<Tasks>,
-    writer: Mutex<BufWriter<File>>,
+    outbox: Outbox,
 }
 
 impl Connection {
-    fn send(&self, message: WorkerMessage) -> io::Result<()> {
-        write_message(&mut *self.writer.lock().unwrap(), &message)
+    fn event(&self, event: EventKind) {
+        self.outbox.task(
+            WorkerMessage::Event(Event {
+                version: PROTOCOL_VERSION,
+                streaming: None,
+                streaming_protocol_version: None,
+                graphics_protocol_version: None,
+                event,
+            }),
+            false,
+        );
     }
 
-    fn event(&self, event: EventKind) -> io::Result<()> {
-        self.send(WorkerMessage::Event(Event {
-            version: PROTOCOL_VERSION,
-            event,
-        }))
+    fn respond(&self, id: RequestId, result: ResponseResult) {
+        self.outbox.control(response(id, result));
     }
+}
 
-    fn respond(&self, id: RequestId, result: ResponseResult) -> io::Result<()> {
-        self.send(WorkerMessage::Response(Response {
-            version: PROTOCOL_VERSION,
-            id,
-            result,
-        }))
-    }
+fn response(id: RequestId, result: ResponseResult) -> WorkerMessage {
+    WorkerMessage::Response(Response {
+        version: PROTOCOL_VERSION,
+        id,
+        result,
+    })
 }
 
 fn protocol_streams() -> io::Result<(File, File)> {
@@ -78,45 +108,125 @@ fn control(
     input: File,
     execute: mpsc::SyncSender<Task>,
     interrupt: Result<StataInterruptHandle, String>,
+    streaming_supported: bool,
+    graphics_supported: bool,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(input);
-    while let Some(request) = read_message::<_, Request>(&mut reader)? {
+    while let Some(value) = read_message::<_, serde_json::Value>(&mut reader)? {
+        connection.outbox.wait_for_control_slot();
+        let id = value.get("id").and_then(serde_json::Value::as_u64);
+        let request: Request = match serde_json::from_value(value) {
+            Ok(request) => request,
+            Err(cause) => {
+                if let Some(id) = id {
+                    connection.respond(id, error("invalid_request", cause.to_string()));
+                    continue;
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidData, cause));
+            }
+        };
         let id = request.id;
         if request.version != PROTOCOL_VERSION {
             connection.respond(
                 id,
                 error("unsupported_version", "Unsupported protocol version"),
-            )?;
+            );
             continue;
         }
 
+        let streaming = match &request.method {
+            RequestMethod::ExecuteStreaming {
+                streaming_protocol_version,
+                ..
+            } => {
+                if *streaming_protocol_version != Some(STREAMING_PROTOCOL_VERSION) {
+                    let message = match streaming_protocol_version {
+                        Some(version) => format!(
+                            "Requested streaming protocol version {version}; required version is {STREAMING_PROTOCOL_VERSION}"
+                        ),
+                        None => format!(
+                            "Streaming request must select streaming protocol version {STREAMING_PROTOCOL_VERSION}"
+                        ),
+                    };
+                    connection.respond(id, error("unsupported_streaming_protocol", message));
+                    continue;
+                }
+                if !streaming_supported {
+                    connection.respond(id, error(
+                        "streaming_not_supported",
+                        "Streaming requires the verified macOS ARM64 StataNow MP 19.5.015 library",
+                    ));
+                    continue;
+                }
+                true
+            }
+            _ => false,
+        };
+
         // Keep task validation, the break request, and its response ordered
         // with respect to completion and admission of the next task.
-        // Do not hold the writer lock while calling request_break: the
-        // runtime's start callback writes while holding the break gate.
+        // Enqueue replies without waiting for the output pipe.
         let mut tasks = connection.tasks.lock().unwrap();
         let result = match request.method {
-            RequestMethod::Execute { task_id, command } => {
+            RequestMethod::Execute { task_id, command }
+            | RequestMethod::ExecuteStreaming {
+                task_id, command, ..
+            } => {
                 if tasks.active.is_some() {
                     error("worker_busy", "A task is already running")
                 } else if !tasks.used.insert(task_id) {
                     error("duplicate_task_id", "Task IDs cannot be reused")
                 } else {
-                    tasks.active = Some(task_id);
+                    tasks.active = Some(Active::Execute(task_id));
                     // There can only be one admitted task, including the
                     // handoff to the runtime thread.
                     execute
                         .try_send(Task {
                             request_id: id,
-                            id: task_id,
-                            command,
+                            operation: Operation::Execute {
+                                id: task_id,
+                                command,
+                                streaming,
+                            },
+                        })
+                        .map_err(io::Error::other)?;
+                    continue;
+                }
+            }
+            RequestMethod::Graphics(params) => {
+                let request: GraphicsRequest = match serde_json::from_value(params) {
+                    Ok(request) => request,
+                    Err(cause) => {
+                        connection.respond(id, error("invalid_graphics_params", cause.to_string()));
+                        continue;
+                    }
+                };
+                if let Err(failure) = GraphStore::validate(&request.operation) {
+                    connection.respond(id, graph_error(failure));
+                    continue;
+                }
+                if !graphics_supported
+                    || request.graphics_protocol_version != GRAPHICS_PROTOCOL_VERSION
+                {
+                    error(
+                        "unsupported_graphics_protocol",
+                        "Select the graphics version offered on Ready",
+                    )
+                } else if tasks.active.is_some() {
+                    error("worker_busy", "A task is already running")
+                } else {
+                    tasks.active = Some(Active::Graph);
+                    execute
+                        .try_send(Task {
+                            request_id: id,
+                            operation: Operation::Graphics(request.operation),
                         })
                         .map_err(io::Error::other)?;
                     continue;
                 }
             }
             RequestMethod::Interrupt { task_id } => {
-                if tasks.active != Some(task_id) {
+                if tasks.active != Some(Active::Execute(task_id)) {
                     error("task_not_active", "No active task matches this Task ID")
                 } else {
                     match &interrupt {
@@ -136,13 +246,51 @@ fn control(
             }
             RequestMethod::Ping => ResponseResult::Pong,
             RequestMethod::Shutdown => {
-                connection.respond(id, ResponseResult::ShutdownAccepted)?;
+                connection.respond(id, ResponseResult::ShutdownAccepted);
                 break;
             }
         };
-        connection.respond(id, result)?;
+        connection.respond(id, result);
     }
     Ok(())
+}
+
+fn graphics_result(
+    connection: &Connection,
+    request_id: RequestId,
+    output: GraphicsOutput,
+) -> ResponseResult {
+    let result = match output {
+        GraphicsOutput::List { graphs } => GraphicsResult::List { graphs },
+        GraphicsOutput::Handle { handle } => GraphicsResult::Handle { handle },
+        GraphicsOutput::Properties { properties } => GraphicsResult::Properties { properties },
+        GraphicsOutput::Edited => GraphicsResult::Edited,
+        GraphicsOutput::Bytes(bytes) => {
+            for (sequence, bytes) in bytes.chunks(GRAPH_CHUNK_BYTES).enumerate() {
+                connection.event(EventKind::GraphChunk {
+                    request_id,
+                    sequence,
+                    base64: STANDARD.encode(bytes),
+                });
+            }
+            let sha256 = Sha256::digest(&bytes).into();
+            connection.event(EventKind::GraphEnd {
+                request_id,
+                next_sequence: bytes.len().div_ceil(GRAPH_CHUNK_BYTES),
+                size: bytes.len(),
+                sha256,
+            });
+            GraphicsResult::Binary {
+                size: bytes.len(),
+                sha256,
+            }
+        }
+    };
+    ResponseResult::Graphics(result)
+}
+
+fn graph_error(failure: GraphFailure) -> ResponseResult {
+    error(failure.code, failure.message)
 }
 
 fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
@@ -176,8 +324,9 @@ fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Sandbox activation must precede all Stata startup and input processing.
-    unsafe { stata_bridge::sandbox::enter_worker_sandbox()? };
-    let (input, output) = protocol_streams()?;
+    let sandboxed = unsafe { stata_bridge::sandbox::enter_worker_sandbox()? };
+    let (input, mut output) = protocol_streams()?;
+    set_nonblocking(&output)?;
     let installation = installation()?;
 
     // The main thread owns Stata from initialization through shutdown.
@@ -188,48 +337,137 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .interrupt_handle()
         .map_err(|error| error.to_string());
 
-    let connection = Arc::new(Connection {
-        tasks: Mutex::default(),
-        writer: Mutex::new(BufWriter::new(output)),
-    });
-    connection.event(EventKind::Ready {
-        pid: std::process::id(),
-    })?;
+    let streaming = runtime.supports_streaming();
+    // Graphics requires reopening its pipes through /dev/fd, which the
+    // sandbox profile does not grant.
+    let mut session_id = [0; 16];
+    let graphics = !sandboxed && streaming && getrandom::fill(&mut session_id).is_ok();
+    let connection = Arc::new(Connection::default());
+    connection.outbox.task(
+        WorkerMessage::Event(Event {
+            version: PROTOCOL_VERSION,
+            streaming: Some(streaming),
+            streaming_protocol_version: streaming.then_some(STREAMING_PROTOCOL_VERSION),
+            graphics_protocol_version: graphics.then_some(GRAPHICS_PROTOCOL_VERSION),
+            event: EventKind::Ready {
+                pid: std::process::id(),
+            },
+        }),
+        false,
+    );
+    let writer = thread::Builder::new()
+        .name("stata-ipc-writer".into())
+        .spawn({
+            let connection = Arc::clone(&connection);
+            move || {
+                while let Some((message, finished)) = connection.outbox.next() {
+                    if finished {
+                        // The final frame is now in the writer's hands.
+                        // Admission can resume without waiting for the pipe.
+                        connection.tasks.lock().unwrap().active = None;
+                    }
+                    if let Err(error) =
+                        write_worker_message(&mut output, &message, Duration::from_secs(10))
+                    {
+                        eprintln!("Stata worker IPC write failed: {error}");
+                        // A failed write may have emitted part of a frame.
+                        // Terminate the connection even if native code is still running.
+                        std::process::exit(1);
+                    }
+                }
+            }
+        })?;
 
     let (execute, commands) = mpsc::sync_channel(1);
     let control_thread = thread::Builder::new().name("stata-control".into()).spawn({
         let connection = Arc::clone(&connection);
-        move || control(&connection, input, execute, interrupt)
+        move || control(&connection, input, execute, interrupt, streaming, graphics)
     })?;
 
+    let mut graphs = GraphStore::new(session_id);
     for task in commands {
-        let result = unsafe {
-            runtime.execute_with_start(&task.command, || {
-                connection.event(EventKind::TaskStarted { task_id: task.id })
-            })
-        };
-        let response = match result {
-            Ok(result) => ResponseResult::Execution {
-                task_id: task.id,
-                return_code: result.return_code,
-                output: result.output,
-            },
-            Err(error_message) => error("execution_error", error_message.to_string()),
+        let result = match task.operation {
+            Operation::Execute {
+                id,
+                command,
+                streaming,
+            } => {
+                graphs.invalidate();
+                let on_start = || {
+                    connection.event(EventKind::TaskStarted { task_id: id });
+                    Ok(())
+                };
+                let mut sequence = 0;
+                let result = unsafe {
+                    if streaming {
+                        runtime.execute_streaming(&command, on_start, |output| {
+                            connection.event(EventKind::OutputChunk(OutputChunk {
+                                task_id: id,
+                                sequence,
+                                output: output.to_owned(),
+                            }));
+                            sequence += 1;
+                            Ok(())
+                        })
+                    } else {
+                        runtime.execute_with_start(&command, on_start)
+                    }
+                };
+                match result {
+                    Ok(result) => {
+                        // Streaming returns only after the reader has drained the
+                        // native tail and joined. Capture errors send no terminator.
+                        if streaming {
+                            connection.event(EventKind::OutputEnd {
+                                task_id: id,
+                                next_sequence: sequence,
+                            });
+                        }
+                        ResponseResult::Execution {
+                            task_id: id,
+                            return_code: result.return_code,
+                            output: result.output,
+                        }
+                    }
+                    Err(cause) => {
+                        let code = if cause
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|error| error.kind() == io::ErrorKind::FileTooLarge)
+                        {
+                            "output_limit"
+                        } else {
+                            "execution_error"
+                        };
+                        error(code, cause.to_string())
+                    }
+                }
+            }
+            Operation::Graphics(operation) => {
+                match unsafe { graphs.run(&mut runtime, operation) } {
+                    Ok(result) => graphics_result(&connection, task.request_id, result),
+                    Err(failure) => graph_error(failure),
+                }
+            }
         };
 
-        // Publish completion before the control thread can admit another task.
-        let mut tasks = connection.tasks.lock().unwrap();
-        tasks.active = None;
-        connection.respond(task.request_id, response)?;
+        // Serialize the completion barrier with control replies and keep the
+        // slot occupied until the writer takes the final frame.
+        let _tasks = connection.tasks.lock().unwrap();
+        connection
+            .outbox
+            .task(response(task.request_id, result), true);
     }
 
-    // Shutdown and EOF stop admission and drain the one admitted task.
-    // Join the control thread to drop its handle before native shutdown,
-    // which may exit the process without returning.
-    control_thread
+    // Stop admission, then flush replies and task output before native shutdown.
+    let control_result = control_thread
         .join()
-        .map_err(|_| io::Error::other("Stata control thread panicked"))??;
-    drop(connection);
+        .map_err(|_| io::Error::other("Stata control thread panicked"));
+    connection.outbox.close();
+    writer
+        .join()
+        .map_err(|_| io::Error::other("Stata IPC writer panicked"))?;
+    control_result??;
+    drop(graphs);
     unsafe { runtime.shutdown()? };
     Ok(())
 }
