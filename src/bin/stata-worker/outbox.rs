@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 
-use stata_bridge::protocol::WorkerMessage;
+use stata_bridge::protocol::{Event, EventKind, Response, ResponseResult, TaskId, WorkerMessage};
 
 const CONTROL_CAPACITY: usize = 512;
 
@@ -18,6 +18,7 @@ struct State {
     task: VecDeque<TaskMessage>,
     control_enqueued: u64,
     control_taken: u64,
+    pending_start: Option<TaskId>,
     prefer_control: bool,
     closed: bool,
 }
@@ -56,6 +57,10 @@ impl Outbox {
     /// making the native reader wait for the host to drain the pipe.
     pub(super) fn task(&self, message: WorkerMessage, finished: bool) {
         let mut state = self.state.lock().unwrap();
+        if let Some(task_id) = started_task(&message) {
+            debug_assert!(state.pending_start.is_none());
+            state.pending_start = Some(task_id);
+        }
         let after_control = finished.then_some(state.control_enqueued);
         state.task.push_back(TaskMessage {
             message,
@@ -77,9 +82,20 @@ impl Outbox {
                 item.after_control
                     .is_none_or(|prior| prior <= state.control_taken)
             });
+            // Native execution may start while the previous frame is still
+            // being written. Hold only the acknowledgement for an unpublished
+            // start. The one writer finishes a frame before taking another.
+            let control_ready = state.control.front().is_some_and(|message| {
+                !matches!(
+                    message,
+                    WorkerMessage::Response(Response {
+                        result: ResponseResult::InterruptAccepted { task_id }, ..
+                    }) if state.pending_start == Some(*task_id)
+                )
+            });
             // Alternate when both lanes can progress. One blocked pipe frame
             // is unavoidable, but a backlog of output cannot starve control.
-            if !state.control.is_empty() && (state.prefer_control || !task_ready) {
+            if control_ready && (state.prefer_control || !task_ready) {
                 let message = state.control.pop_front().unwrap();
                 state.control_taken += 1;
                 state.prefer_control = false;
@@ -88,6 +104,9 @@ impl Outbox {
             }
             if task_ready {
                 let task = state.task.pop_front().unwrap();
+                if started_task(&task.message).is_some() {
+                    state.pending_start = None;
+                }
                 state.prefer_control = true;
                 return Some((task.message, task.after_control.is_some()));
             }
@@ -96,5 +115,15 @@ impl Outbox {
             }
             state = self.changed.wait(state).unwrap();
         }
+    }
+}
+
+fn started_task(message: &WorkerMessage) -> Option<TaskId> {
+    match message {
+        WorkerMessage::Event(Event {
+            event: EventKind::TaskStarted { task_id },
+            ..
+        }) => Some(*task_id),
+        _ => None,
     }
 }

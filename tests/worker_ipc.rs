@@ -663,3 +663,155 @@ fn native_stream_terminates_after_the_final_drain_even_when_empty() {
     }
     shutdown(&mut worker, 3);
 }
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn task_started_precedes_interrupt_ack_when_previous_response_blocks_the_pipe() {
+    struct TestDirectory(std::path::PathBuf);
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = env::temp_dir().join(format!(
+        "stata-bridge-worker-start-order-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&path).unwrap();
+    let directory = TestDirectory(path);
+    let row = "row-value-".repeat(12);
+    fs::write(directory.0.join("first.do"), format!(
+        "quietly {{\n set linesize 255\n forvalues i=1/14000 {{\n noisily display \"{row}\"\n }}\n}}\n"
+    )).unwrap();
+    fs::write(
+        directory.0.join("second.do"),
+        r#"quietly {
+    file open mark using "second-running", write text
+    file close mark
+    forvalues i=1/140 {
+        sleep 100
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut worker = start(&directory.0);
+    start_task(&mut worker, 1, 11, "do first.do");
+    // Leave the first response, which is larger than the pipe, unread. The
+    // writer can release admission as soon as it takes that frame.
+    thread::sleep(Duration::from_millis(400));
+    send(
+        &mut worker,
+        2,
+        RequestMethod::ExecuteStreaming {
+            task_id: 12,
+            command: "do second.do".into(),
+        },
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while !directory.0.join("second-running").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "second task did not enter Stata while the pipe was backed up"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    send(&mut worker, 3, RequestMethod::Interrupt { task_id: 12 });
+    // Give the control reader time to process the request before draining.
+    thread::sleep(SHORT_TIMEOUT);
+
+    let mut order = Vec::new();
+    let mut sequence = 0;
+    let mut ended = false;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let message = worker
+            .receive_message(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        match message {
+            Some(WorkerMessage::Response(Response {
+                id: 1,
+                result:
+                    ResponseResult::Execution {
+                        task_id: 11,
+                        return_code: 0,
+                        output,
+                    },
+                ..
+            })) => {
+                assert!(output.len() > 1024 * 1024);
+                order.push("Execution#11");
+            }
+            Some(WorkerMessage::Event(Event {
+                event: EventKind::TaskStarted { task_id: 12 },
+                ..
+            })) => {
+                order.push("TaskStarted#12");
+            }
+            Some(WorkerMessage::Response(Response {
+                id: 3,
+                result: ResponseResult::InterruptAccepted { task_id: 12 },
+                ..
+            })) => {
+                order.push("InterruptAccepted#12");
+                assert!(
+                    order.contains(&"TaskStarted#12"),
+                    "interrupt acknowledged before start: {order:?}"
+                );
+            }
+            Some(WorkerMessage::Event(Event {
+                event: EventKind::OutputChunk(chunk),
+                ..
+            })) => {
+                assert!(!ended);
+                assert_eq!((chunk.task_id, chunk.sequence), (12, sequence));
+                sequence += 1;
+            }
+            Some(WorkerMessage::Event(Event {
+                event:
+                    EventKind::OutputEnd {
+                        task_id: 12,
+                        next_sequence,
+                    },
+                ..
+            })) => {
+                assert!(!ended);
+                assert_eq!(next_sequence, sequence);
+                ended = true;
+            }
+            Some(WorkerMessage::Response(Response {
+                id: 2,
+                result:
+                    ResponseResult::Execution {
+                        task_id: 12,
+                        return_code: 1,
+                        ..
+                    },
+                ..
+            })) => {
+                assert!(ended);
+                order.push("Execution#12");
+                break;
+            }
+            other => panic!("unexpected JSON Lines message: {other:?}"),
+        }
+    }
+    assert_eq!(
+        order,
+        [
+            "Execution#11",
+            "TaskStarted#12",
+            "InterruptAccepted#12",
+            "Execution#12"
+        ]
+    );
+    println!(
+        "JSON Lines order with the previous response blocking: {}",
+        order.join(" → ")
+    );
+    start_task(&mut worker, 4, 13, "display 1+1");
+    assert_display(&mut worker, 4, 13);
+    shutdown(&mut worker, 5);
+}

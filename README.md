@@ -52,7 +52,8 @@ without draining the chunks first. The worker keeps control replies in a bounded
 queue and pauses request reading when that queue fills. Replies resume as the
 host reads from the pipe. Task output uses a separate bounded queue, so chunk
 traffic cannot consume the control queue's slots. The final execution response
-follows every chunk for its task.
+follows every chunk for its task. An `interrupt_accepted` reply can overtake
+queued chunks but always follows `task_started` for the same task.
 
 A raw client shares one JSON Lines pipe for all replies. The worker can switch
 between control and output at frame boundaries. If writing any frame fails or
