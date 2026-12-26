@@ -6,6 +6,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::error::StataError;
 use crate::protocol::{
     EventKind, MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk, PROTOCOL_VERSION,
@@ -100,6 +102,7 @@ struct OutputDispatch {
     sender: mpsc::Sender<OutputChunk>,
     next_sequence: u64,
     total_bytes: usize,
+    digest: Sha256,
 }
 
 struct ActiveTask {
@@ -254,6 +257,7 @@ impl StataSession {
                 sender,
                 next_sequence: 0,
                 total_bytes: 0,
+                digest: Sha256::new(),
             }),
         )?;
         let output = StataOutput {
@@ -648,6 +652,7 @@ impl Shared {
                     }
                     output.next_sequence += 1;
                     output.total_bytes += chunk.output.len();
+                    output.digest.update(chunk.output.as_bytes());
                     let _ = output.sender.send(chunk);
                 }
                 EventKind::Ready { .. } => {
@@ -677,11 +682,19 @@ impl Shared {
                     };
                     if let (Some(active), Ok(result)) = (&state.active, &result)
                         && let Some(stream) = &active.output
-                        && (!active.started || stream.total_bytes != result.output.len())
                     {
-                        return Err(StataError::Protocol(format!(
-                            "stream length differs from execution output for task {id}"
-                        )));
+                        if !active.started || stream.total_bytes != result.output.len() {
+                            return Err(StataError::Protocol(format!(
+                                "stream length differs from execution output for task {id}"
+                            )));
+                        }
+                        if stream.digest.clone().finalize()
+                            != Sha256::digest(result.output.as_bytes())
+                        {
+                            return Err(StataError::Protocol(format!(
+                                "stream content differs from execution output for task {id}"
+                            )));
+                        }
                     }
                     if let Some(active) = state.active.take() {
                         let _ = active.result.set(result);

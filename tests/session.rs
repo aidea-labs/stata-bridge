@@ -884,3 +884,42 @@ fn stalled_ipc_reader_does_not_block_a_live_interrupt_or_leave_a_worker_running(
         }
     }
 }
+
+#[test]
+fn streaming_rejects_mismatched_tasks_sequences_lengths_and_contents() {
+    for (task_id, sequence, final_output, expected_error) in [
+        (2, 0, "alpha", "unexpected output for task 2"),
+        (1, 1, "alpha", "invalid output chunk for task 1"),
+        (1, 0, "al", "stream length differs from execution output"),
+        (
+            1,
+            0,
+            "omega",
+            "stream content differs from execution output",
+        ),
+    ] {
+        let body = format!(
+            r#"
+printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"ready","data":{{"pid":'"$$"'}},"streaming":true}}}}'
+IFS= read -r execute
+printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"task_started","data":{{"task_id":1}}}}}}'
+printf '%s\n' '{{"kind":"event","message":{{"version":1,"event":"output_chunk","data":{{"task_id":{task_id},"sequence":{sequence},"output":"alpha"}}}}}}'
+printf '%s\n' '{{"kind":"response","message":{{"version":1,"id":1,"type":"execution","data":{{"task_id":1,"return_code":0,"output":"{final_output}"}}}}}}'
+"#
+        );
+        let worker = fixture(None, &body);
+        let mut session = StataSession::with_config(worker, config()).unwrap();
+        let (task, mut output) = session.execute_streaming("display 1").unwrap();
+        if task_id == 1 && sequence == 0 {
+            assert_eq!(output.next_chunk().unwrap().unwrap().output, "alpha");
+        }
+        assert!(matches!(
+            task.wait(),
+            Err(StataError::Protocol(message)) if message.starts_with(expected_error)
+        ));
+        assert!(matches!(
+            output.next_chunk(),
+            Err(StataError::Protocol(message)) if message.starts_with(expected_error)
+        ));
+    }
+}
