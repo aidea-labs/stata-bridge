@@ -1,4 +1,6 @@
 use super::Result;
+use super::log::SessionLog;
+use chrono::{DateTime, Local};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use stata_bridge::config::StataBridgeConfig;
 use stata_bridge::discovery::StataInstallation;
@@ -63,6 +65,8 @@ pub struct History {
     session: String,
     run: i64,
     sequence: i64,
+    log: Option<SessionLog>,
+    log_error: Option<io::Error>,
 }
 
 impl History {
@@ -152,7 +156,34 @@ impl History {
             session: format!("{:032x}", u128::from_be_bytes(nonce)),
             run: 0,
             sequence: 0,
+            log: None,
+            log_error: None,
         })
+    }
+
+    pub fn open_log(
+        &mut self,
+        path: Option<&Path>,
+        working_dir: &Path,
+        started: &DateTime<Local>,
+    ) -> Result<()> {
+        self.log = Some(SessionLog::open(path, working_dir, started, &self.session)?);
+        Ok(())
+    }
+
+    fn mirror(&mut self, text: &str, line: bool) {
+        if self.log_error.is_none()
+            && let Some(log) = &mut self.log
+        {
+            self.log_error = log.record(text, line).err();
+        }
+    }
+
+    pub fn check_log(&self) -> io::Result<()> {
+        match &self.log_error {
+            Some(err) => Err(io::Error::new(err.kind(), err.to_string())),
+            None => Ok(()),
+        }
     }
 
     pub fn start(
@@ -175,6 +206,9 @@ impl History {
         tx.execute("INSERT INTO runs(session_id,run_id,command,status,submitted_at,started_at,finished_at,return_code)
                     VALUES (?1,0,'Stata initialization','Done',?2,?2,?3,0)",params![self.session,started,now()])?;
         tx.commit()?;
+        if self.log.is_some() {
+            self.mirror_run();
+        }
         Ok(())
     }
 
@@ -186,6 +220,9 @@ impl History {
                     VALUES (?1,?2,?3,'Running',?4,?4)",
             params![self.session, self.run, command, now()],
         )?;
+        if self.log.is_some() {
+            self.mirror_run();
+        }
         Ok(())
     }
 
@@ -206,11 +243,22 @@ impl History {
                 kind,
                 chunk
             ])?;
+        if self.log.is_some() && self.log_error.is_none() {
+            let content = self.db.query_row(
+                "SELECT content FROM outputs WHERE session_id=? AND run_id=? AND sequence=?",
+                params![self.session, self.run, self.sequence],
+                |row| row.get::<_, String>(0),
+            );
+            match content {
+                Ok(text) => self.mirror(&text, false),
+                Err(err) => self.log_error = Some(io::Error::other(err)),
+            }
+        }
         self.sequence += 1;
         Ok(())
     }
 
-    pub fn finish(&self, rc: Option<i32>, interrupted: bool) -> Result<()> {
+    pub fn finish(&mut self, rc: Option<i32>, interrupted: bool) -> Result<()> {
         let (status, reason) = match rc {
             Some(0) => ("Done", None),
             Some(1) if interrupted => ("Interrupt", None),
@@ -219,14 +267,48 @@ impl History {
         };
         self.db.execute("UPDATE runs SET status=?,failure_reason=?,return_code=?,finished_at=? WHERE session_id=? AND run_id=?",
             params![status,reason,rc,now(),self.session,self.run])?;
+        if self.log.is_some() {
+            self.mirror_run();
+        }
         Ok(())
     }
 
-    pub fn close(&self) -> Result<()> {
+    fn mirror_run(&mut self) {
+        if self.log_error.is_some() {
+            return;
+        }
+        let run = self.db.query_row(
+            "SELECT command, status, return_code FROM runs WHERE session_id=? AND run_id=?",
+            params![self.session, self.run],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i32>>(2)?,
+                ))
+            },
+        );
+        match run {
+            Ok((command, status, _)) if status == "Running" => {
+                self.mirror(&format!(". {command}"), true)
+            }
+            Ok((_, status, Some(code))) => {
+                self.mirror(&format!("[run {} {status} r({code})]", self.run), true)
+            }
+            Ok((_, status, None)) => self.mirror(&format!("[run {} {status}]", self.run), true),
+            Err(err) => self.log_error = Some(io::Error::other(err)),
+        }
+    }
+
+    pub fn close(&mut self) -> Result<()> {
         self.db.execute(
             "UPDATE workers SET closed_at=? WHERE session_id=?",
             params![now(), self.session],
         )?;
+        self.check_log()?;
+        if let Some(mut log) = self.log.take() {
+            log.close()?;
+        }
         Ok(())
     }
 }

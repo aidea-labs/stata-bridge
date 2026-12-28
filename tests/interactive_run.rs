@@ -265,6 +265,64 @@ fn persistent_state_clean_output_and_one_history_row_per_block() {
         2
     );
     assert_eq!(count("SELECT count(*) FROM runs WHERE run_id=1"), 2);
+    assert!(!root.join(".stata").exists());
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn log_mirrors_sqlite_in_order_in_the_initial_working_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    success(execute(
+        root,
+        &["--log", "--working-dir", "project"],
+        "display 12345\ncd ..\ndisplay 67890\nexit\n",
+    ));
+    let files = std::fs::read_dir(project.join(".stata"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    let log = std::fs::read_to_string(&files[0]).unwrap();
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let session: String = db
+        .query_row("SELECT session_id FROM workers", [], |row| row.get(0))
+        .unwrap();
+    assert!(log.contains(&format!("Session {session}")));
+    let mut statement = db
+        .prepare(
+            "SELECT r.run_id,r.command, GROUP_CONCAT(o.content,'')
+         FROM runs r JOIN (SELECT * FROM outputs ORDER BY sequence) o USING(session_id,run_id)
+         GROUP BY r.run_id ORDER BY r.run_id",
+        )
+        .unwrap();
+    let sections = statement
+        .query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let command: String = row.get(1)?;
+            let content: String = row.get(2)?;
+            Ok(format!(". {command}\n{content}[run {id} Done r(0)]\n"))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(sections.len(), 3);
+    assert!(log.contains(&sections.concat()), "{log}");
+    assert!(log.ends_with("Session closed\n"));
+    assert!(!root.join(".stata").exists());
+
+    success(execute(
+        root,
+        &["--log", "manual.log", "--working-dir", "project"],
+        "display 88888\nexit\n",
+    ));
+    assert!(
+        std::fs::read_to_string(project.join("manual.log"))
+            .unwrap()
+            .contains("\n88888\n")
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 mod history;
 mod input;
+mod log;
 mod output;
 
 use clap::{Args, ValueEnum};
@@ -32,6 +33,9 @@ pub(super) struct RunArgs {
     /// Start Stata in this directory. Defaults to the current directory.
     #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
     working_dir: Option<PathBuf>,
+    /// Mirror SQLite history to FILE, or to a dated log under .stata when omitted.
+    #[arg(long, num_args = 0..=1, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
+    log: Option<Option<PathBuf>>,
     /// Print the local SQLite history path without starting Stata.
     /// Set STATA_BRIDGE_DATA_PATH to override the data directory.
     #[arg(long)]
@@ -108,17 +112,23 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
             current.interrupted = true;
         }
     })?;
-    let start = history::now();
+    let started = chrono::Local::now();
+    if let Some(path) = &args.log {
+        history.open_log(path.as_deref(), &working_dir, &started)?;
+    }
     let mut session = StataSession::spawn_journaled(&config, Default::default())?;
     history.start(
         &config.installation,
         session.pid().ok_or("No worker PID")?,
-        start,
+        started.timestamp_micros(),
         &working_dir,
     )?;
-    let outcome = match args.transport {
-        Transport::Stdio => stdio(&mut session, &mut history, &active, editor),
-    };
+    let outcome = (|| {
+        history.check_log()?;
+        match args.transport {
+            Transport::Stdio => stdio(&mut session, &mut history, &active, editor),
+        }
+    })();
     let shutdown = session.shutdown();
     let closed = history.close();
     outcome?;
@@ -159,11 +169,13 @@ fn stdio(
         match outcome {
             Ok(rc) => {
                 history.finish(Some(rc), was_interrupted)?;
+                history.check_log()?;
                 failed |= rc != 0;
             }
             Err(err) => {
+                let recorded = history.append("error", &err.to_string());
                 history.finish(None, was_interrupted)?;
-                history.append("error", &err.to_string())?;
+                recorded?;
                 return Err(err);
             }
         }
