@@ -75,9 +75,11 @@ fn collect_block(
 pub(super) struct BlockState {
     lines: usize,
     continuation: bool,
+    continued_command: String,
     compound_quotes: usize,
     braces: usize,
     until_end: bool,
+    end_block_header_lines: usize,
     semicolon: bool,
     in_comment: bool,
 }
@@ -101,7 +103,7 @@ impl BlockState {
             "> ".into()
         } else {
             let n = if self.until_end {
-                self.lines
+                self.lines - self.end_block_header_lines + 1
             } else {
                 self.lines + 1
             };
@@ -162,7 +164,17 @@ impl BlockState {
             code.push(c);
         }
 
-        let code = code.trim();
+        let mut statement = std::mem::take(&mut self.continued_command);
+        if !statement.is_empty() {
+            statement.push(' ');
+        }
+        statement.push_str(code.trim());
+        self.continuation = continuation;
+        if continuation {
+            self.continued_command = statement;
+            return Ok(true);
+        }
+        let code = statement.trim();
         if matches!(code, "#delimit ;" | "#delim ;") {
             self.semicolon = true;
         } else if matches!(
@@ -201,9 +213,11 @@ impl BlockState {
                 Some("mata" | "mata:" | "python" | "python:") => words.next().is_none(),
                 _ => false,
             };
+            if self.until_end {
+                self.end_block_header_lines = self.lines;
+            }
         }
-        self.continuation = continuation;
-        Ok(self.braces > 0 || self.until_end || self.semicolon || self.in_comment || continuation)
+        Ok(self.braces > 0 || self.until_end || self.semicolon || self.in_comment)
     }
 }
 
@@ -218,6 +232,7 @@ mod tests {
             "di \"{ // }\"",
             "di `\"quoted \"{\" value\"'",
             "di 1 ///\n + 2",
+            "program ///\n define demo\n display 42\nend",
             "program define demo\ndi 1\nend",
             "cap program drop demo",
             "mata:\n2+2\nend",
@@ -253,7 +268,7 @@ mod tests {
             ("program de demo", "program define"),
             ("program demo", "program define"),
             ("prog define demo", "program define"),
-            ("captur nois program de demo", "program define"),
+            ("captur nois program ///\n de demo", "program define"),
             ("inp x", "input"),
             ("forv i=1/2 {", "forvalues"),
             ("wh 0 {", "while"),
@@ -265,5 +280,17 @@ mod tests {
             assert!(err.to_string().contains(expected), "{err}");
             assert_eq!(input, b" display 42\nend\n");
         }
+    }
+
+    #[test]
+    fn first_program_line_is_numbered_one_after_a_continued_header() {
+        let mut state = BlockState::default();
+        assert!(state.continues("program ///").unwrap());
+        assert_eq!(state.prompt(), "> ");
+        assert!(state.continues("define demo").unwrap());
+        assert_eq!(state.prompt(), "  1. ");
+        assert!(state.continues(" display 44").unwrap());
+        assert_eq!(state.prompt(), "  2. ");
+        assert!(!state.continues("end").unwrap());
     }
 }
