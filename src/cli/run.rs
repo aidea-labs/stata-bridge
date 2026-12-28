@@ -14,7 +14,7 @@ use stata_bridge::{
 use std::{
     env,
     io::{self, IsTerminal},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -36,6 +36,12 @@ pub(super) struct RunArgs {
     /// Mirror SQLite history to FILE, or to a dated log under .stata when omitted.
     #[arg(long, num_args = 0..=1, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
     log: Option<Option<PathBuf>>,
+    /// Run a setup do-file before accepting commands or running batch files.
+    #[arg(long = "do", value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
+    setup: Option<PathBuf>,
+    /// Run do-files in order, write a session log, and exit.
+    #[arg(long, num_args = 1.., value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
+    batch: Vec<PathBuf>,
     /// Print the local SQLite history path without starting Stata.
     /// Set STATA_BRIDGE_DATA_PATH to override the data directory.
     #[arg(long)]
@@ -64,6 +70,24 @@ fn installation() -> Result<StataInstallation> {
         .ok_or_else(|| "Stata not found. Set STATA_APP_PATH or use stata-cli discovery use.".into())
 }
 
+fn do_command(path: &Path) -> Result<String> {
+    // Stata expands macros inside quoted strings. Only pass literal paths here.
+    let literal = path
+        .to_str()
+        .filter(|value| {
+            !value.is_empty()
+                && !value.contains(['"', '`', '$', '\\'])
+                && !value.chars().any(char::is_control)
+        })
+        .ok_or_else(|| {
+            format!(
+                "Cannot pass do-file path literally to Stata: {}",
+                path.display()
+            )
+        })?;
+    Ok(format!("do \"{literal}\""))
+}
+
 #[derive(Default)]
 struct Active {
     task: Option<StataTask>,
@@ -76,6 +100,13 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         println!("{}", db.display());
         return Ok(());
     }
+    let batch = !args.batch.is_empty();
+    let startup_commands = args
+        .setup
+        .iter()
+        .chain(&args.batch)
+        .map(|path| Ok((path, do_command(path)?)))
+        .collect::<Result<Vec<_>>>()?;
     let working_dir = match args.working_dir {
         Some(path) => {
             let directory = path
@@ -100,7 +131,7 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     let mut config = StataWorkerConfig::new(worker, stata);
     config.current_dir = Some(working_dir.clone());
     let mut history = History::open(&db)?;
-    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let interactive = !batch && io::stdin().is_terminal() && io::stdout().is_terminal();
     let editor = interactive.then(DefaultEditor::new).transpose()?;
     let active = Arc::new(Mutex::new(Active::default()));
     let handler = Arc::clone(&active);
@@ -113,8 +144,9 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         }
     })?;
     let started = chrono::Local::now();
-    if let Some(path) = &args.log {
-        history.open_log(path.as_deref(), &working_dir, &started)?;
+    if batch || args.log.is_some() {
+        let path = args.log.as_ref().and_then(|path| path.as_deref());
+        history.open_log(path, &working_dir, &started)?;
     }
     let mut session = StataSession::spawn_journaled(&config, Default::default())?;
     history.start(
@@ -125,6 +157,19 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     )?;
     let outcome = (|| {
         history.check_log()?;
+        for (path, command) in startup_commands {
+            let rc = run_command(&mut session, &mut history, &active, &command)?;
+            if rc != 0 {
+                return Err(format!(
+                    "Do-file {} failed with Stata return code {rc}.",
+                    path.display()
+                )
+                .into());
+            }
+        }
+        if batch {
+            return Ok(());
+        }
         match args.transport {
             Transport::Stdio => stdio(&mut session, &mut history, &active, editor),
         }
@@ -134,6 +179,30 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     outcome?;
     shutdown?;
     closed
+}
+
+fn run_command(
+    session: &mut StataSession,
+    history: &mut History,
+    active: &Mutex<Active>,
+    code: &str,
+) -> Result<i32> {
+    history.begin(code)?;
+    let outcome = output::execute(session, history, active, code);
+    let was_interrupted = std::mem::take(&mut *active.lock().unwrap()).interrupted;
+    match outcome {
+        Ok(rc) => {
+            history.finish(Some(rc), was_interrupted)?;
+            history.check_log()?;
+            Ok(rc)
+        }
+        Err(err) => {
+            let recorded = history.append("error", &err.to_string());
+            history.finish(None, was_interrupted)?;
+            recorded?;
+            Err(err)
+        }
+    }
 }
 
 fn stdio(
@@ -163,22 +232,7 @@ fn stdio(
         if let Some(editor) = editor.as_mut() {
             editor.add_history_entry(code.as_str())?;
         }
-        history.begin(&code)?;
-        let outcome = output::execute(session, history, active, &code);
-        let was_interrupted = std::mem::take(&mut *active.lock().unwrap()).interrupted;
-        match outcome {
-            Ok(rc) => {
-                history.finish(Some(rc), was_interrupted)?;
-                history.check_log()?;
-                failed |= rc != 0;
-            }
-            Err(err) => {
-                let recorded = history.append("error", &err.to_string());
-                history.finish(None, was_interrupted)?;
-                recorded?;
-                return Err(err);
-            }
-        }
+        failed |= run_command(session, history, active, &code)? != 0;
     }
     if failed && !interactive {
         return Err("At least one Stata command failed.".into());

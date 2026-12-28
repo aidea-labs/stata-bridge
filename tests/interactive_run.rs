@@ -344,3 +344,121 @@ fn error_is_printed_once_and_does_not_poison_subsequent_input() {
     let count:i64=db.query_row("SELECT count(*) FROM runs WHERE (run_id=1 AND status='Fail' AND return_code=111 AND failure_reason='StataError') OR (run_id=2 AND status='Done' AND return_code=0)",[],|r|r.get(0)).unwrap();
     assert_eq!(count, 2);
 }
+
+#[test]
+fn startup_and_batch_require_file_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    for option in ["--do", "--batch"] {
+        let output = cli(temp.path()).args(["run", option]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+    assert!(!temp.path().join("data").exists());
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn setup_file_leaves_the_worker_available_for_more_commands() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("setup.do"), "quietly set obs 7\n").unwrap();
+    let out = success(execute(root, &["--do", "setup.do"], "display _N\nexit\n"));
+    assert_eq!(out.lines().last(), Some("7"), "{out}");
+    assert!(!root.join(".stata").exists());
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn batch_runs_multiple_files_in_order_and_logs_to_one_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let steps = root.join("steps");
+    std::fs::create_dir(&steps).unwrap();
+    for (path, code) in [
+        (
+            root.join("setup.do"),
+            "quietly set obs 1\nquietly gen x=10\ncd steps\n",
+        ),
+        (steps.join("a.do"), "quietly replace x=x+11\ndisplay x[1]\n"),
+        (
+            steps.join("b space.do"),
+            "quietly replace x=x*2\ndisplay x[1]\n",
+        ),
+        (steps.join("c.do"), "quietly replace x=x+1\ndisplay x[1]\n"),
+    ] {
+        std::fs::write(path, code).unwrap();
+    }
+    let output = success(execute(
+        root,
+        &["--batch", "a.do", "b space.do", "c.do", "--do", "setup.do"],
+        "display 99999\n",
+    ));
+    let values = output
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .collect::<Vec<_>>();
+    assert_eq!(values, [21, 42, 43], "{output}");
+
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let workers: u32 = db
+        .query_row(
+            "SELECT count(*) FROM workers WHERE closed_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(workers, 1);
+    let mut query = db
+        .prepare("SELECT command FROM runs WHERE run_id>0 ORDER BY run_id")
+        .unwrap();
+    let commands = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        commands,
+        [
+            "do \"setup.do\"",
+            "do \"a.do\"",
+            "do \"b space.do\"",
+            "do \"c.do\"",
+        ]
+    );
+    let mut logs = std::fs::read_dir(root.join(".stata")).unwrap();
+    let log = std::fs::read_to_string(logs.next().unwrap().unwrap().path()).unwrap();
+    assert!(logs.next().is_none());
+    for (index, command) in commands.iter().enumerate() {
+        assert!(log.contains(&format!("\n. {command}\n")));
+        assert!(log.contains(&format!("[run {} Done r(0)]", index + 1)));
+    }
+    assert!(log.ends_with("Session closed\n"));
+    assert!(!steps.join(".stata").exists());
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn batch_stops_on_failure_and_honors_an_explicit_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("fail.do"), "error 459\n").unwrap();
+    std::fs::write(root.join("later.do"), "display 99999\n").unwrap();
+    let output = execute(
+        root,
+        &["--batch", "fail.do", "later.do", "--log", "batch.log"],
+        "",
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("459"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("99999"));
+    let log = std::fs::read_to_string(root.join("batch.log")).unwrap();
+    assert!(log.contains("[run 1 Fail r(459)]"));
+    assert!(log.ends_with("Session closed\n"));
+    assert!(!root.join(".stata").exists());
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let runs: u32 = db
+        .query_row("SELECT count(*) FROM runs WHERE run_id>0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(runs, 1);
+}
