@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 mod config;
 mod discovery;
+mod run;
 
 const EXIT_NOT_FOUND: u8 = 3;
 const EXIT_INVALID_PATH: u8 = 4;
@@ -22,6 +23,12 @@ enum Commands {
 
     /// Manage persistent configuration.
     Config(config::ConfigArgs),
+
+    /// Start an interactive Stata session. Type exit to close it.
+    #[command(
+        after_help = "Use ↑ for command history, Ctrl+C to interrupt and Ctrl+D to exit.\nCommands and output are stored locally in SQLite. Use --db-path to locate the file."
+    )]
+    Run(run::RunArgs),
 }
 
 pub fn run() -> ExitCode {
@@ -30,5 +37,12 @@ pub fn run() -> ExitCode {
     match cli.command {
         Commands::Discovery(args) => discovery::run(args),
         Commands::Config(args) => config::run(args),
+        Commands::Run(args) => match run::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }

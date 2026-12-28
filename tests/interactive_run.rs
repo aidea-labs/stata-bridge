@@ -1,0 +1,234 @@
+//! Exercise the installed command shape with isolated user data and configuration.
+use std::{
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+fn cli(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stata-cli"));
+    command
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("STATA_BRIDGE_DATA_PATH", root.join("data"))
+        .env("TMPDIR", root)
+        .env_remove("STATA_APP_PATH")
+        .current_dir(root);
+    command
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn licensed_cli(root: &Path) -> Command {
+    let mut command = cli(root);
+    if let Some(path) = std::env::var_os("STATA_APP_PATH") {
+        command.env("STATA_APP_PATH", path);
+    }
+    command
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires licensed Stata with verified native journal streaming"]
+fn long_do_file_has_one_run_and_exactly_the_streamed_output_in_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let marker = "abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz";
+    std::fs::write(
+        root.join("long.do"),
+        format!("quietly {{\nset linesize 200\nforvalues i = 1/100000 {{\nnoisily display \"{marker}\"\n}}\n}}\n"),
+    )
+    .unwrap();
+    let mut child = licensed_cli(root)
+        .args(["run", "-t", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"do long.do\nexit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.len() > 8 * 1024 * 1024);
+    assert_eq!(text.lines().filter(|line| *line == marker).count(), 100_000);
+
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM runs WHERE run_id > 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    let mut stmt = db
+        .prepare("SELECT sequence,content FROM outputs WHERE run_id = 1 ORDER BY sequence")
+        .unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    let mut offset = 0;
+    let mut seq = 0_u64;
+    while let Some(row) = rows.next().unwrap() {
+        assert_eq!(row.get::<_, u64>(0).unwrap(), seq);
+        let chunk: String = row.get(1).unwrap();
+        assert!(text[offset..].starts_with(&chunk));
+        offset += chunk.len();
+        seq += 1;
+    }
+    assert_eq!(offset, text.len());
+}
+
+#[test]
+fn db_path_is_read_only_and_stdio_is_the_only_transport() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for args in [&[][..], &["--transport", "stdio"], &["-t", "stdio"]] {
+        let out = cli(root)
+            .arg("run")
+            .args(args)
+            .arg("--db-path")
+            .output()
+            .unwrap();
+        assert_eq!(
+            Path::new(success(out).trim()),
+            root.join("data/.stata-bridge/worker.db")
+        );
+    }
+    let out = cli(root)
+        .args(["run", "--transport", "http"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let missing = cli(root)
+        .env("STATA_APP_PATH", root.join("missing"))
+        .arg("run")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("STATA_APP_PATH"));
+    assert!(!root.join("data").exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn default_history_uses_the_project_data_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    #[cfg(target_os = "macos")]
+    let directory = root.join("Library/Application Support/com.aidea-labs.stata-bridge");
+    #[cfg(target_os = "linux")]
+    let directory = root.join("xdg-data/stata-bridge");
+
+    for data_path in [None, Some("")] {
+        let mut command = cli(root);
+        command
+            .env("XDG_DATA_HOME", root.join("xdg-data"))
+            .env("DATA_PATH", root.join("another-app"));
+        match data_path {
+            None => command.env_remove("STATA_BRIDGE_DATA_PATH"),
+            Some(value) => command.env("STATA_BRIDGE_DATA_PATH", value),
+        };
+        let output = command.args(["run", "--db-path"]).output().unwrap();
+        assert_eq!(
+            Path::new(success(output).trim()),
+            directory.join("worker.db")
+        );
+        assert!(!directory.exists());
+    }
+}
+
+fn execute(root: &Path, args: &[&str], code: &str) -> Output {
+    let mut child = licensed_cli(root)
+        .arg("run")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(code.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn persistent_state_clean_output_and_one_history_row_per_block() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let code = "set obs 1\ngen x=40\nlocal label \"中文\"\nforvalues i=1/2 {\n quietly replace x=x+1\n}\ndisplay \"`label'\"\ndisplay x[1]\n  ExIt  \ndisplay 999\n";
+    let out = success(execute(root, &[], code));
+    assert!(out.ends_with("中文\n42\n"), "{out}");
+    assert!(!out.contains("forvalues") && !out.contains("999"));
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM workers WHERE closed_at >= created_at AND length(worker_id)=8 AND author!='' AND stata_path!=''"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM runs WHERE status='Done' AND submitted_at <= started_at AND started_at <= finished_at AND return_code=0"
+        ),
+        7
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM runs WHERE run_id=0 AND command='Stata initialization'"),
+        1
+    );
+    let block: String = db
+        .query_row("SELECT command FROM runs WHERE run_id=4", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(block, "forvalues i=1/2 {\n quietly replace x=x+1\n}");
+    let journal:String=db.query_row("SELECT group_concat(content,'') FROM (SELECT content FROM outputs ORDER BY run_id,sequence)",[],|row|row.get(0)).unwrap();
+    assert_eq!(journal, out);
+    assert_eq!(success(execute(root, &["-t", "stdio"], "di _N\n")), "0\n");
+    assert_eq!(
+        count("SELECT count(*) FROM workers WHERE closed_at IS NOT NULL"),
+        2
+    );
+    assert_eq!(count("SELECT count(*) FROM runs WHERE run_id=1"), 2);
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn error_is_printed_once_and_does_not_poison_subsequent_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let out = execute(
+        root,
+        &["--transport", "stdio"],
+        "display missing_variable\ndisplay 37 ///\n + 5\nexit\n",
+    );
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.matches("r(111)").count(), 1, "{text}");
+    assert!(text.ends_with("r(111);\n42\n"), "{text}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("r(111)"));
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let count:i64=db.query_row("SELECT count(*) FROM runs WHERE (run_id=1 AND status='Fail' AND return_code=111 AND failure_reason='StataError') OR (run_id=2 AND status='Done' AND return_code=0)",[],|r|r.get(0)).unwrap();
+    assert_eq!(count, 2);
+}

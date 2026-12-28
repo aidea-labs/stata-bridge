@@ -17,9 +17,10 @@ use crate::graphics::{
 };
 use crate::protocol::{
     EventKind, GRAPH_CHUNK_BYTES, GRAPHICS_PROTOCOL_VERSION, GraphicsOperation, GraphicsRequest,
-    GraphicsResult, MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk,
-    PROTOCOL_VERSION, Request, RequestId, RequestMethod, ResponseResult,
-    STREAMING_PROTOCOL_VERSION, TaskId, WorkerMessage,
+    GraphicsResult, JOURNAL_STREAMING_PROTOCOL_VERSION, MAX_CHUNK_BYTES, MAX_JOURNAL_BYTES,
+    MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, OutputChunk, PROTOCOL_VERSION, Request, RequestId,
+    RequestMethod, ResponseResult, STREAMING_PROTOCOL_VERSION, TaskId, WorkerMessage,
+    journal_receipt,
 };
 use crate::runtime::StataResult;
 use crate::worker::{StataWorker, StataWorkerConfig, StataWorkerReceiver, StataWorkerSender};
@@ -108,6 +109,7 @@ pub struct StataOutput {
 }
 
 struct OutputDispatch {
+    version: u32,
     sender: mpsc::Sender<OutputChunk>,
     next_sequence: u64,
     total_bytes: usize,
@@ -260,6 +262,17 @@ impl StataSession {
         Self::with_config(worker, config)
     }
 
+    /// Start a worker in its own process group for terminal-managed interrupts.
+    /// Enables journal streaming on supported installations.
+    pub fn spawn_journaled(
+        worker: &StataWorkerConfig,
+        config: StataSessionConfig,
+    ) -> Result<Self, StataError> {
+        let worker = StataWorker::spawn_journaled(worker)
+            .map_err(|error| StataError::WorkerStart(error.into()))?;
+        Self::with_config(worker, config)
+    }
+
     /// Return the owned worker's process ID, if the session still owns it.
     pub fn pid(&self) -> Option<u32> {
         self.worker.as_ref().map(StataWorker::pid)
@@ -287,6 +300,19 @@ impl StataSession {
         self.streaming_protocol_version == Some(STREAMING_PROTOCOL_VERSION)
     }
 
+    /// Whether the worker supports recording output without a duplicate final copy.
+    pub fn supports_journal_streaming(&self) -> bool {
+        self.streaming_protocol_version == Some(JOURNAL_STREAMING_PROTOCOL_VERSION)
+    }
+
+    /// Consume output via the stream. The completed task's output is empty.
+    pub fn execute_journaled(
+        &mut self,
+        command: String,
+    ) -> Result<(StataTask, StataOutput), StataError> {
+        self.stream(command, JOURNAL_STREAMING_PROTOCOL_VERSION)
+    }
+
     /// Submit a command and return both its task handle and its live output.
     ///
     /// Returns an error before sending the command if the worker did not
@@ -295,12 +321,21 @@ impl StataSession {
         &mut self,
         command: impl Into<String>,
     ) -> Result<(StataTask, StataOutput), StataError> {
+        self.stream(command.into(), STREAMING_PROTOCOL_VERSION)
+    }
+
+    fn stream(
+        &mut self,
+        command: String,
+        version: u32,
+    ) -> Result<(StataTask, StataOutput), StataError> {
         // Dispatch enforces per-task byte and chunk limits and never waits
         // for the application to receive output.
         let (sender, receiver) = mpsc::channel();
         let task = self.submit(
-            command.into(),
+            command,
             Some(OutputDispatch {
+                version,
                 sender,
                 next_sequence: 0,
                 total_bytes: 0,
@@ -328,13 +363,16 @@ impl StataSession {
         if state.active.is_some() {
             return Err(StataError::Busy);
         }
-        if output.is_some() && !self.supports_streaming() {
+        if let Some(stream) = &output
+            && self.streaming_protocol_version != Some(stream.version)
+        {
+            let required = stream.version;
             let message = match self.streaming_protocol_version {
                 Some(version) => format!(
-                    "Worker advertises streaming protocol version {version}; required version is {STREAMING_PROTOCOL_VERSION}"
+                    "Worker advertises streaming protocol version {version}; required version is {required}"
                 ),
                 None => format!(
-                    "Worker did not advertise a streaming protocol version; required version is {STREAMING_PROTOCOL_VERSION}"
+                    "Worker did not advertise a streaming protocol version; required version is {required}"
                 ),
             };
             return Err(StataError::WorkerRejected {
@@ -349,11 +387,11 @@ impl StataSession {
             shared: Arc::clone(&self.shared),
             request_timeout: self.config.request_timeout,
         };
-        let method = if output.is_some() {
+        let method = if let Some(stream) = &output {
             RequestMethod::ExecuteStreaming {
                 task_id: id,
                 command,
-                streaming_protocol_version: Some(STREAMING_PROTOCOL_VERSION),
+                streaming_protocol_version: Some(stream.version),
             }
         } else {
             RequestMethod::Execute {
@@ -605,6 +643,11 @@ impl Drop for StataSession {
 }
 
 impl StataTask {
+    /// Distinguish a failed task from a temporary wait timeout.
+    pub fn has_terminal_error(&self) -> bool {
+        self.result.get().is_some_and(Result::is_err)
+    }
+
     /// Return the task's identifier within its session.
     pub fn id(&self) -> TaskId {
         self.id
@@ -869,11 +912,16 @@ impl Shared {
                             chunk.task_id
                         )));
                     }
+                    let max_bytes = if output.version == JOURNAL_STREAMING_PROTOCOL_VERSION {
+                        MAX_JOURNAL_BYTES
+                    } else {
+                        MAX_STREAM_BYTES
+                    };
                     if output.next_sequence != chunk.sequence
                         || chunk.output.is_empty()
                         || chunk.output.len() > MAX_CHUNK_BYTES
                         || output.next_sequence >= MAX_STREAM_CHUNKS
-                        || chunk.output.len() > MAX_STREAM_BYTES - output.total_bytes
+                        || chunk.output.len() > max_bytes - output.total_bytes
                     {
                         return Err(StataError::Protocol(format!(
                             "invalid output chunk for task {}",
@@ -986,7 +1034,7 @@ impl Shared {
                     let active = state.active.as_mut().unwrap();
                     match &mut active.operation {
                         ActiveOperation::Execute { result, output, .. } => {
-                            let execution = match response.result {
+                            let mut execution = match response.result {
                                 ResponseResult::Execution {
                                     task_id,
                                     return_code,
@@ -1000,18 +1048,26 @@ impl Shared {
                                 }
                                 _ => return Err(invalid_reply(id, "execution")),
                             };
-                            if let (Some(stream), Ok(result)) = (output, &execution) {
+                            if let (Some(stream), Ok(result)) = (output, &mut execution) {
                                 if !stream.ended {
                                     return Err(StataError::Protocol(format!(
                                         "execution response before OutputEnd for task {id}"
                                     )));
                                 }
-                                if stream.total_bytes != result.output.len() {
+                                if stream.version == JOURNAL_STREAMING_PROTOCOL_VERSION {
+                                    let receipt = journal_receipt(
+                                        stream.total_bytes,
+                                        stream.digest.clone().finalize().into(),
+                                    );
+                                    if result.output != receipt {
+                                        return Err(invalid_reply(id, "journal length or digest"));
+                                    }
+                                    result.output.clear();
+                                } else if stream.total_bytes != result.output.len() {
                                     return Err(StataError::Protocol(format!(
                                         "stream length differs from execution output for task {id}"
                                     )));
-                                }
-                                if stream.digest.clone().finalize()
+                                } else if stream.digest.clone().finalize()
                                     != Sha256::digest(result.output.as_bytes())
                                 {
                                     return Err(StataError::Protocol(format!(
@@ -1113,4 +1169,129 @@ fn read_messages(mut receiver: StataWorkerReceiver, shared: &Shared) {
 
 fn remaining(start: Instant, timeout: Duration) -> Duration {
     timeout.saturating_sub(start.elapsed())
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+    use std::process::Command;
+
+    // Check negotiation and final-frame verification without a Stata license.
+    fn fixture(ending: &str) -> StataSession {
+        let mut worker = Command::new("/bin/sh");
+        worker.arg("-c").arg(r#"
+printf '%s\n' '{"kind":"event","message":{"version":1,"event":"ready","data":{"pid":'"$$"'},"streaming":true,"streaming_protocol_version":2}}'
+IFS= read -r request || exit 17
+case "$request" in
+    *'"method":"execute_streaming"'*'"streaming_protocol_version":2'*) ;;
+    *) exit 18 ;;
+esac
+printf '%s\n' '{"kind":"event","message":{"version":1,"event":"task_started","data":{"task_id":1}}}'
+printf '%s\n' '{"kind":"event","message":{"version":1,"event":"output_chunk","data":{"task_id":1,"sequence":0,"output":"alpha"}}}'
+printf '%s\n' "$1"
+IFS= read -r shutdown || exit 19
+printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"shutdown_accepted"}}'
+"#).arg("fixture").arg(ending);
+        StataSession::new(StataWorker::spawn_command(&mut worker).unwrap()).unwrap()
+    }
+
+    fn completion(receipt: &str, end: bool) -> String {
+        let mut frames = String::new();
+        if end {
+            frames.push_str(r#"{"kind":"event","message":{"version":1,"event":"output_end","data":{"task_id":1,"next_sequence":1}}}"#);
+            frames.push('\n');
+        }
+        frames.push_str(
+            &serde_json::json!({
+                "kind":"response","message":{"version":1,"id":1,"type":"execution",
+                "data":{"task_id":1,"return_code":111,"output":receipt}}
+            })
+            .to_string(),
+        );
+        frames
+    }
+
+    #[test]
+    fn journal_checks_end_and_digest_and_preserves_return_code() {
+        let digest: [u8; 32] = Sha256::digest(b"alpha").into();
+        let receipt = journal_receipt(5, digest);
+        for ending in [
+            completion(&receipt, false),
+            completion(&journal_receipt(4, digest), true),
+            completion(&journal_receipt(5, [0; 32]), true),
+            completion("alpha", true),
+        ] {
+            let mut session = fixture(&ending);
+            let (task, _) = session.execute_journaled("test".into()).unwrap();
+            assert!(matches!(task.wait(), Err(StataError::Protocol(_))));
+        }
+
+        let mut session = fixture(&completion(&receipt, true));
+        assert!(session.supports_journal_streaming());
+        assert!(!session.supports_streaming());
+        assert!(matches!(
+            session.execute_streaming("must not run"),
+            Err(StataError::WorkerRejected { .. })
+        ));
+        let (task, mut stream) = session.execute_journaled("test".into()).unwrap();
+        assert_eq!(stream.next_chunk().unwrap().unwrap().output, "alpha");
+        assert!(stream.next_chunk().unwrap().is_none());
+        let result = task.wait().unwrap();
+        assert_eq!(result.return_code, 111);
+        assert!(result.output.is_empty());
+        session.shutdown().unwrap();
+    }
+
+    #[test]
+    fn journal_partial_capture_failure_is_not_reported_as_success() {
+        let mut session = fixture(
+            r#"{"kind":"response","message":{"version":1,"id":1,"type":"error","data":{"code":"output_limit","message":"too large"}}}"#,
+        );
+        let (task, mut stream) = session.execute_journaled("test".into()).unwrap();
+        assert_eq!(stream.next_chunk().unwrap().unwrap().output, "alpha");
+        assert!(
+            matches!(stream.next_chunk(),Err(StataError::WorkerRejected{code,..}) if code=="output_limit")
+        );
+        assert!(
+            matches!(task.wait(),Err(StataError::WorkerRejected{code,..}) if code=="output_limit")
+        );
+        session.shutdown().unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires licensed verified STATA_APP_PATH and STATA_TEST_WORKER_PATH"]
+    fn journal_delivers_more_than_eight_mib_once() {
+        use crate::discovery::{DiscoveryTrait, StataDiscovery};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = StataWorkerConfig::new(
+            std::env::var_os("STATA_TEST_WORKER_PATH").unwrap(),
+            StataDiscovery.load_from_env().unwrap(),
+        );
+        config.current_dir = Some(dir.path().to_owned());
+        let script = r#"quietly {
+    forvalues i=1/100000 {
+        noisily display _dup(96) char(88)
+    }
+}
+"#;
+        std::fs::write(dir.path().join("long.do"), script).unwrap();
+        let mut session = StataSession::spawn_journaled(&config, Default::default()).unwrap();
+        assert!(session.supports_journal_streaming());
+        let (task, mut output) = session.execute_journaled("do long.do".into()).unwrap();
+        let mut total = 0usize;
+        let mut next = 0;
+        while let Some(chunk) = output.next_chunk().unwrap() {
+            assert_eq!(chunk.sequence, next);
+            next += 1;
+            assert!(chunk.output.len() <= MAX_CHUNK_BYTES);
+            total += chunk.output.matches('X').count();
+        }
+        let reply = task.wait().unwrap();
+        assert_eq!(reply.return_code, 0);
+        assert_eq!(total, 9_600_000);
+        assert!(reply.output.is_empty());
+        assert_eq!(session.execute("display 42").unwrap().output.trim(), "42");
+        session.shutdown().unwrap();
+    }
 }

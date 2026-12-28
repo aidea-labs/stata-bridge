@@ -70,8 +70,22 @@ impl StataWorker {
     /// Paths are resolved relative to the host before setting the child's directory.
     /// The returned worker may still be initializing.
     pub fn spawn_with_config(config: &StataWorkerConfig) -> io::Result<Self> {
+        Self::spawn_configured(config, false)
+    }
+
+    pub(crate) fn spawn_journaled(config: &StataWorkerConfig) -> io::Result<Self> {
+        Self::spawn_configured(config, true)
+    }
+
+    fn spawn_configured(config: &StataWorkerConfig, journal: bool) -> io::Result<Self> {
         let installation = &config.installation;
         let mut command = Command::new(path::absolute(&config.executable)?);
+        if journal {
+            command.arg("--journal-stream");
+            // CLI handles terminal interrupts and forwards to the selected task.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
         command
             .env(
                 "STATA_BRIDGE_ENTRY_PATH",
