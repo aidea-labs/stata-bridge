@@ -227,6 +227,10 @@ fn stdio(
             Ok(Some(line)) => line,
             Err(e) if interactive && e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if interactive && e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) if interactive && e.kind() == io::ErrorKind::InvalidInput => {
+                eprintln!("{e}");
+                continue;
+            }
             Err(e) => return Err(e.into()),
         };
         if let Some(editor) = editor.as_mut() {

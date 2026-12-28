@@ -7,7 +7,7 @@ pub(super) struct Paste(VecDeque<String>);
 
 impl Paste {
     pub(super) fn read(&mut self, editor: &mut DefaultEditor) -> io::Result<Option<String>> {
-        collect_block(|state| {
+        let result = collect_block(|state| {
             if let Some(line) = self.0.pop_front() {
                 return Ok(Some(line));
             }
@@ -22,7 +22,11 @@ impl Paste {
                 Err(ReadlineError::Interrupted) => Err(io::ErrorKind::Interrupted.into()),
                 Err(e) => Err(io::Error::other(e)),
             }
-        })
+        });
+        if result.is_err() {
+            self.0.clear();
+        }
+        result
     }
 }
 
@@ -52,7 +56,7 @@ fn collect_block(
             code.push('\n');
         }
         code.push_str(&line);
-        if !state.continues(&line) {
+        if !state.continues(&line)? {
             return Ok(Some(code));
         }
     }
@@ -78,6 +82,17 @@ pub(super) struct BlockState {
     in_comment: bool,
 }
 
+fn command_prefix(word: &str, full: &str, minimum: usize) -> bool {
+    word.len() >= minimum && full.starts_with(word)
+}
+
+fn full_block_command(command: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("Write `{command}` in full when entering a Stata block."),
+    )
+}
+
 impl BlockState {
     pub(super) fn prompt(&self) -> String {
         if self.lines == 0 {
@@ -94,7 +109,7 @@ impl BlockState {
         }
     }
 
-    pub(super) fn continues(&mut self, line: &str) -> bool {
+    pub(super) fn continues(&mut self, line: &str) -> io::Result<bool> {
         self.lines += 1;
         let mut code = String::new();
         let mut continuation = false;
@@ -158,23 +173,37 @@ impl BlockState {
         } else if code.trim_end_matches(';') == "end" {
             self.until_end = false;
         } else if !self.until_end {
-            let mut words = code.split_whitespace().skip_while(|s| {
-                matches!(
-                    s.trim_end_matches(':'),
-                    "quietly" | "qui" | "capture" | "cap" | "noisily" | "noi"
-                )
-            });
+            let mut words = code
+                .trim_end_matches(';')
+                .split_whitespace()
+                .skip_while(|s| {
+                    let prefix = s.trim_end_matches(':');
+                    command_prefix(prefix, "quietly", 3)
+                        || command_prefix(prefix, "capture", 3)
+                        || command_prefix(prefix, "noisily", 3)
+                });
             self.until_end = match words.next() {
-                Some("program" | "prog") => {
-                    !matches!(words.next(), Some("dir" | "list" | "drop") | None)
-                }
+                Some(word) if command_prefix(word, "program", 2) => match words.next() {
+                    Some("dir" | "list" | "drop" | "properties") | None => false,
+                    Some("define") if word == "program" => words.next().is_some(),
+                    _ => return Err(full_block_command("program define")),
+                },
                 Some("input") => true,
+                Some(word) if command_prefix(word, "input", 3) => {
+                    return Err(full_block_command("input"));
+                }
+                Some(word) if word != "forvalues" && command_prefix(word, "forvalues", 4) => {
+                    return Err(full_block_command("forvalues"));
+                }
+                Some(word) if word != "while" && command_prefix(word, "while", 2) => {
+                    return Err(full_block_command("while"));
+                }
                 Some("mata" | "mata:" | "python" | "python:") => words.next().is_none(),
                 _ => false,
             };
         }
         self.continuation = continuation;
-        self.braces > 0 || self.until_end || self.semicolon || self.in_comment || continuation
+        Ok(self.braces > 0 || self.until_end || self.semicolon || self.in_comment || continuation)
     }
 }
 
@@ -214,6 +243,27 @@ mod tests {
                 read_codeblock(&mut code.as_bytes()).unwrap_err().kind(),
                 io::ErrorKind::UnexpectedEof
             );
+        }
+    }
+
+    #[test]
+    fn reject_short_block_openers_before_submitting_any_line() {
+        for (input, expected) in [
+            ("pr de demo", "program define"),
+            ("program de demo", "program define"),
+            ("program demo", "program define"),
+            ("prog define demo", "program define"),
+            ("captur nois program de demo", "program define"),
+            ("inp x", "input"),
+            ("forv i=1/2 {", "forvalues"),
+            ("wh 0 {", "while"),
+        ] {
+            let text = format!("{input}\n display 42\nend\n");
+            let mut input = text.as_bytes();
+            let err = read_codeblock(&mut input).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(input, b" display 42\nend\n");
         }
     }
 }

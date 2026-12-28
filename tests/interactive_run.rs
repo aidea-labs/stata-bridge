@@ -346,6 +346,36 @@ fn error_is_printed_once_and_does_not_poison_subsequent_input() {
 }
 
 #[test]
+#[ignore = "requires licensed Stata"]
+fn full_multiline_commands_and_do_file_abbreviations_run_in_one_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("legacy.do"),
+        "pr de demo_legacy\n display 43\nend\n",
+    )
+    .unwrap();
+    let out = success(execute(
+        root,
+        &[],
+        concat!(
+            "display 40 + ///\n2\n",
+            "program define demo_full\n display 44\nend\n",
+            "demo_full\n",
+            "do legacy.do\n",
+            "demo_legacy\n",
+            "input x\n7\nend\n",
+            "forvalues i=1/2 {\n display x[1] + `i'\n}\nexit\n",
+        ),
+    ));
+    let values = out
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .collect::<Vec<_>>();
+    assert_eq!(values, [42, 44, 43, 8, 9], "{out}");
+}
+
+#[test]
 fn startup_and_batch_require_file_arguments() {
     let temp = tempfile::tempdir().unwrap();
     for option in ["--do", "--batch"] {

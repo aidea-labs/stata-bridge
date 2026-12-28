@@ -52,7 +52,7 @@ impl Include {
         echo.push('\n');
         for line in code.lines() {
             let _ = writeln!(echo, "{}{line}", state.prompt());
-            state.continues(line);
+            let _ = state.continues(line);
         }
         Self {
             echo: Some(echo),
