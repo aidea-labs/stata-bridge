@@ -1,14 +1,11 @@
-use super::{Active, History, Result};
-use stata_bridge::{StataError, StataSession, StataTask, ipc::MAX_IPC_FRAME_BYTES};
-use std::{
-    io::{self, Write},
-    sync::Mutex,
-};
+use super::{History, Result};
+use stata_bridge::{StataError, StataOutput, StataSession, StataTask, ipc::MAX_IPC_FRAME_BYTES};
+use std::io::{self, Write};
 use tempfile::NamedTempFile;
 
 // include runs in the current local macro scope. Retain the private file
 // until execution completes, but only journal the user's original text.
-fn prepare(code: &str) -> Result<(String, Option<NamedTempFile>)> {
+pub(super) fn prepare(code: &str) -> Result<(String, Option<NamedTempFile>)> {
     if !code.contains(['\n', '\r']) && code.len() <= (MAX_IPC_FRAME_BYTES - 1024) / 6 {
         return Ok((code.into(), None));
     }
@@ -87,29 +84,30 @@ impl Include {
     }
 }
 
-pub(super) fn execute(
+pub(super) fn submit(
     session: &mut StataSession,
+    command: String,
+) -> Result<(StataTask, Option<StataOutput>)> {
+    if session.supports_journal_streaming() {
+        let (task, output) = session.execute_journaled(command)?;
+        Ok((task, Some(output)))
+    } else if session.supports_streaming() {
+        let (task, output) = session.execute_streaming(command)?;
+        Ok((task, Some(output)))
+    } else {
+        Ok((session.execute_async(command)?, None))
+    }
+}
+
+pub(super) fn relay(
     history: &mut History,
-    active: &Mutex<Active>,
     code: &str,
+    via_include: bool,
+    task: StataTask,
+    mut stream: Option<StataOutput>,
 ) -> Result<i32> {
-    let (command, source) = prepare(code)?;
-    let (task, mut stream) = {
-        let mut current = active.lock().unwrap();
-        let submitted = if session.supports_journal_streaming() {
-            let (task, output) = session.execute_journaled(command)?;
-            (task, Some(output))
-        } else if session.supports_streaming() {
-            let (task, output) = session.execute_streaming(command)?;
-            (task, Some(output))
-        } else {
-            (session.execute_async(command)?, None)
-        };
-        current.task = Some(submitted.0.clone());
-        submitted
-    };
     let mut stdout = io::stdout().lock();
-    let mut filter = source.as_ref().map(|_| Include::new(code));
+    let mut filter = via_include.then(|| Include::new(code));
     let mut emit = |text: &str| -> Result<()> {
         if !text.is_empty() {
             history.append("text", text)?;

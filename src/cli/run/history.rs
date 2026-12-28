@@ -220,9 +220,20 @@ impl History {
                     VALUES (?1,?2,?3,'Running',?4,?4)",
             params![self.session, self.run, command, now()],
         )?;
+        Ok(())
+    }
+
+    pub fn mirror_start(&mut self) {
         if self.log.is_some() {
             self.mirror_run();
         }
+    }
+
+    pub fn discard_unsubmitted(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM runs WHERE session_id=? AND run_id=?",
+            params![self.session, self.run],
+        )?;
         Ok(())
     }
 

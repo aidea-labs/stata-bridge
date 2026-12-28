@@ -15,7 +15,10 @@ use std::{
     env,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -94,6 +97,38 @@ struct Active {
     interrupted: bool,
 }
 
+#[derive(Default)]
+struct RunControl {
+    batch: bool,
+    cancelled: AtomicBool,
+    active: Mutex<Active>,
+}
+
+impl RunControl {
+    fn interrupt(&self) {
+        if self.batch {
+            // Latch before waiting on a command submission or interrupt reply.
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+        let mut current = self.active.lock().unwrap();
+        if let Some(task) = &current.task
+            && task.interrupt().is_ok()
+        {
+            current.interrupted = true;
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Stata batch cancelled.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn run(args: RunArgs) -> Result<()> {
     let db = history::default_cli_database_path()?;
     if args.db_path {
@@ -101,6 +136,14 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         return Ok(());
     }
     let batch = !args.batch.is_empty();
+    let interactive = !batch && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let editor = interactive.then(DefaultEditor::new).transpose()?;
+    let control = Arc::new(RunControl {
+        batch,
+        ..RunControl::default()
+    });
+    let handler = Arc::clone(&control);
+    ctrlc::set_handler(move || handler.interrupt())?;
     let startup_commands = args
         .setup
         .iter()
@@ -130,24 +173,14 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     }
     let mut config = StataWorkerConfig::new(worker, stata);
     config.current_dir = Some(working_dir.clone());
+    control.check()?;
     let mut history = History::open(&db)?;
-    let interactive = !batch && io::stdin().is_terminal() && io::stdout().is_terminal();
-    let editor = interactive.then(DefaultEditor::new).transpose()?;
-    let active = Arc::new(Mutex::new(Active::default()));
-    let handler = Arc::clone(&active);
-    ctrlc::set_handler(move || {
-        let mut current = handler.lock().unwrap();
-        if let Some(task) = &current.task
-            && task.interrupt().is_ok()
-        {
-            current.interrupted = true;
-        }
-    })?;
     let started = chrono::Local::now();
     if batch || args.log.is_some() {
         let path = args.log.as_ref().and_then(|path| path.as_deref());
         history.open_log(path, &working_dir, &started)?;
     }
+    control.check()?;
     let mut session = StataSession::spawn_journaled(&config, Default::default())?;
     history.start(
         &config.installation,
@@ -157,8 +190,10 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     )?;
     let outcome = (|| {
         history.check_log()?;
+        control.check()?;
         for (path, command) in startup_commands {
-            let rc = run_command(&mut session, &mut history, &active, &command)?;
+            let rc = run_command(&mut session, &mut history, &control, &command)?;
+            control.check()?;
             if rc != 0 {
                 return Err(format!(
                     "Do-file {} failed with Stata return code {rc}.",
@@ -171,25 +206,45 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
             return Ok(());
         }
         match args.transport {
-            Transport::Stdio => stdio(&mut session, &mut history, &active, editor),
+            Transport::Stdio => stdio(&mut session, &mut history, &control, editor),
         }
     })();
     let shutdown = session.shutdown();
     let closed = history.close();
     outcome?;
     shutdown?;
-    closed
+    closed?;
+    control.check()?;
+    Ok(())
 }
 
 fn run_command(
     session: &mut StataSession,
     history: &mut History,
-    active: &Mutex<Active>,
+    control: &RunControl,
     code: &str,
 ) -> Result<i32> {
-    history.begin(code)?;
-    let outcome = output::execute(session, history, active, code);
-    let was_interrupted = std::mem::take(&mut *active.lock().unwrap()).interrupted;
+    control.check()?;
+    let (command, source) = output::prepare(code)?;
+    let submitted = {
+        let mut current = control.active.lock().unwrap();
+        control.check()?;
+        history.begin(code)?;
+        // SQLite can wait on another writer. Recheck before sending Stata the command.
+        if let Err(err) = control.check() {
+            history.discard_unsubmitted()?;
+            return Err(err.into());
+        }
+        let submitted = output::submit(session, command);
+        if let Ok((task, _)) = &submitted {
+            current.task = Some(task.clone());
+        }
+        submitted
+    };
+    history.mirror_start();
+    let outcome = submitted
+        .and_then(|(task, stream)| output::relay(history, code, source.is_some(), task, stream));
+    let was_interrupted = std::mem::take(&mut *control.active.lock().unwrap()).interrupted;
     match outcome {
         Ok(rc) => {
             history.finish(Some(rc), was_interrupted)?;
@@ -208,7 +263,7 @@ fn run_command(
 fn stdio(
     session: &mut StataSession,
     history: &mut History,
-    active: &Mutex<Active>,
+    control: &RunControl,
     mut editor: Option<DefaultEditor>,
 ) -> Result<()> {
     let interactive = editor.is_some();
@@ -236,10 +291,34 @@ fn stdio(
         if let Some(editor) = editor.as_mut() {
             editor.add_history_entry(code.as_str())?;
         }
-        failed |= run_command(session, history, active, &code)? != 0;
+        failed |= run_command(session, history, control, &code)? != 0;
     }
     if failed && !interactive {
         return Err("At least one Stata command failed.".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_between_commands_cancels_only_batch_mode() {
+        let batch = RunControl {
+            batch: true,
+            ..RunControl::default()
+        };
+        batch.check().unwrap();
+        batch.interrupt();
+        assert_eq!(
+            batch.check().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(batch.active.lock().unwrap().task.is_none());
+
+        let interactive = RunControl::default();
+        interactive.interrupt();
+        interactive.check().unwrap();
+    }
 }
