@@ -46,16 +46,8 @@ struct Include {
 
 impl Include {
     fn new(code: &str) -> Self {
-        use std::fmt::Write;
-        let mut echo = String::new();
-        let mut state = super::input::BlockState::default();
-        echo.push('\n');
-        for line in code.lines() {
-            let _ = writeln!(echo, "{}{line}", state.prompt());
-            let _ = state.continues(line);
-        }
         Self {
-            echo: Some(echo),
+            echo: Some(format!("\n{}", super::input::command_transcript(code))),
             pending: String::new(),
         }
     }

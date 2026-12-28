@@ -171,14 +171,6 @@ impl History {
         Ok(())
     }
 
-    fn mirror(&mut self, text: &str, line: bool) {
-        if self.log_error.is_none()
-            && let Some(log) = &mut self.log
-        {
-            self.log_error = log.record(text, line).err();
-        }
-    }
-
     pub fn check_log(&self) -> io::Result<()> {
         match &self.log_error {
             Some(err) => Err(io::Error::new(err.kind(), err.to_string())),
@@ -206,9 +198,6 @@ impl History {
         tx.execute("INSERT INTO runs(session_id,run_id,command,status,submitted_at,started_at,finished_at,return_code)
                     VALUES (?1,0,'Stata initialization','Done',?2,?2,?3,0)",params![self.session,started,now()])?;
         tx.commit()?;
-        if self.log.is_some() {
-            self.mirror_run();
-        }
         Ok(())
     }
 
@@ -220,9 +209,7 @@ impl History {
                     VALUES (?1,?2,?3,'Running',?4,?4)",
             params![self.session, self.run, command, now()],
         )?;
-        if self.log.is_some() {
-            self.mirror_run();
-        }
+        self.mirror_command();
         Ok(())
     }
 
@@ -243,14 +230,16 @@ impl History {
                 kind,
                 chunk
             ])?;
-        if self.log.is_some() && self.log_error.is_none() {
+        if let Some(log) = &mut self.log
+            && self.log_error.is_none()
+        {
             let content = self.db.query_row(
                 "SELECT content FROM outputs WHERE session_id=? AND run_id=? AND sequence=?",
                 params![self.session, self.run, self.sequence],
                 |row| row.get::<_, String>(0),
             );
             match content {
-                Ok(text) => self.mirror(&text, false),
+                Ok(text) => self.log_error = log.write_output(&text).err(),
                 Err(err) => self.log_error = Some(io::Error::other(err)),
             }
         }
@@ -267,35 +256,21 @@ impl History {
         };
         self.db.execute("UPDATE runs SET status=?,failure_reason=?,return_code=?,finished_at=? WHERE session_id=? AND run_id=?",
             params![status,reason,rc,now(),self.session,self.run])?;
-        if self.log.is_some() {
-            self.mirror_run();
-        }
         Ok(())
     }
 
-    fn mirror_run(&mut self) {
+    fn mirror_command(&mut self) {
+        let Some(log) = &mut self.log else { return };
         if self.log_error.is_some() {
             return;
         }
-        let run = self.db.query_row(
-            "SELECT command, status, return_code FROM runs WHERE session_id=? AND run_id=?",
+        let command = self.db.query_row(
+            "SELECT command FROM runs WHERE session_id=? AND run_id=?",
             params![self.session, self.run],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<i32>>(2)?,
-                ))
-            },
+            |row| row.get::<_, String>(0),
         );
-        match run {
-            Ok((command, status, _)) if status == "Running" => {
-                self.mirror(&format!(". {command}"), true)
-            }
-            Ok((_, status, Some(code))) => {
-                self.mirror(&format!("[run {} {status} r({code})]", self.run), true)
-            }
-            Ok((_, status, None)) => self.mirror(&format!("[run {} {status}]", self.run), true),
+        match command {
+            Ok(command) => self.log_error = log.write_command(&command).err(),
             Err(err) => self.log_error = Some(io::Error::other(err)),
         }
     }
