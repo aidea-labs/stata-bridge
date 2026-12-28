@@ -10,7 +10,10 @@ use crate::ffi::{
     StataSetOutputBufferSize, StataShutdown,
 };
 use crate::loader::StataLoader;
-use crate::protocol::{MAX_CHUNK_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS};
+use crate::protocol::{
+    MAX_CHUNK_BYTES, MAX_JOURNAL_BYTES, MAX_STREAM_BYTES, MAX_STREAM_CHUNKS, journal_receipt,
+};
+use sha2::{Digest, Sha256};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod streaming_identity;
@@ -292,6 +295,31 @@ impl StataRuntime {
         on_start: impl FnOnce() -> io::Result<()>,
         on_output: impl FnMut(&str) -> io::Result<()> + Send,
     ) -> Result<StataResult, Box<dyn std::error::Error>> {
+        unsafe { self.stream(command, on_start, on_output, false) }
+    }
+
+    /// Worker-only journal mode. Execution.output carries a small receipt;
+    /// the consumer retains the emitted fragments.
+    ///
+    /// # Safety
+    /// Same native and callback requirements as [Self::execute_streaming].
+    #[doc(hidden)]
+    pub unsafe fn execute_journaled(
+        &mut self,
+        command: &str,
+        on_start: impl FnOnce() -> io::Result<()>,
+        on_output: impl FnMut(&str) -> io::Result<()> + Send,
+    ) -> Result<StataResult, Box<dyn std::error::Error>> {
+        unsafe { self.stream(command, on_start, on_output, true) }
+    }
+
+    unsafe fn stream(
+        &mut self,
+        command: &str,
+        on_start: impl FnOnce() -> io::Result<()>,
+        on_output: impl FnMut(&str) -> io::Result<()> + Send,
+        journal: bool,
+    ) -> Result<StataResult, Box<dyn std::error::Error>> {
         if !self.supports_streaming() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -309,7 +337,13 @@ impl StataRuntime {
         // Allow native bursts above the bridge limit to be detected before the
         // Stata buffer starts discarding old lines.
         unsafe {
-            set_size(2 * MAX_STREAM_BYTES);
+            set_size(
+                2 * if journal {
+                    MAX_JOURNAL_BYTES
+                } else {
+                    MAX_STREAM_BYTES
+                },
+            );
             clear_output();
         }
 
@@ -322,7 +356,7 @@ impl StataRuntime {
                     if started.recv().is_err() {
                         return Ok(String::new());
                     }
-                    capture_output(get_output, running, on_output)
+                    capture_output(get_output, running, on_output, journal)
                 })?;
             let return_code = self.run_command(
                 move || {
@@ -436,9 +470,17 @@ fn capture_output(
     get_output: StataGetOutputBuffer,
     running: mpsc::Receiver<()>,
     mut emit: impl FnMut(&str) -> io::Result<()>,
+    journal: bool,
 ) -> io::Result<String> {
     const INTERVAL: Duration = Duration::from_millis(15);
+    let limit = if journal {
+        MAX_JOURNAL_BYTES
+    } else {
+        MAX_STREAM_BYTES
+    };
     let mut output = String::new();
+    let mut digest = Sha256::new();
+    let mut total = 0;
     let mut bytes = Vec::new();
     let mut chunks = 0;
     loop {
@@ -449,31 +491,55 @@ fn capture_output(
         // separate string. Append does not change that string. Only this
         // thread calls the getter and the owner waits before clearing it.
         let ptr = unsafe { get_output() };
-        if !ptr.is_null() {
-            let incoming = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-            if output.len() + bytes.len() + incoming.len() > MAX_STREAM_BYTES {
-                return Err(output_limit());
-            }
-            bytes.extend_from_slice(incoming);
-        }
-        let decoded = decode_output(&mut bytes, finished);
-        if output.len() + decoded.len() > MAX_STREAM_BYTES {
+        let mut incoming = if ptr.is_null() {
+            &[][..]
+        } else {
+            unsafe { CStr::from_ptr(ptr) }.to_bytes()
+        };
+        if total + bytes.len() + incoming.len() > limit {
             return Err(output_limit());
         }
-        let mut remaining = decoded.as_str();
-        while !remaining.is_empty() {
-            let end = remaining.floor_char_boundary(MAX_CHUNK_BYTES.min(remaining.len()));
-            let chunk = &remaining[..end];
-            chunks += 1;
-            if chunks > MAX_STREAM_CHUNKS {
+        // Keep the journal decoder bounded even for a large native burst.
+        // UTF-8 tails carry over between windows and across native reads.
+        loop {
+            let width = if journal {
+                incoming.len().min(MAX_CHUNK_BYTES)
+            } else {
+                incoming.len()
+            };
+            bytes.extend_from_slice(&incoming[..width]);
+            incoming = &incoming[width..];
+            let decoded = decode_output(&mut bytes, finished && incoming.is_empty());
+            if total + decoded.len() > limit {
                 return Err(output_limit());
             }
-            emit(chunk)?;
-            output.push_str(chunk);
-            remaining = &remaining[end..];
+            let mut remaining = decoded.as_str();
+            while !remaining.is_empty() {
+                let end = remaining.floor_char_boundary(MAX_CHUNK_BYTES.min(remaining.len()));
+                let chunk = &remaining[..end];
+                chunks += 1;
+                if chunks > MAX_STREAM_CHUNKS {
+                    return Err(output_limit());
+                }
+                emit(chunk)?;
+                total += chunk.len();
+                if journal {
+                    digest.update(chunk.as_bytes());
+                } else {
+                    output.push_str(chunk);
+                }
+                remaining = &remaining[end..];
+            }
+            if incoming.is_empty() {
+                break;
+            }
         }
         if finished {
-            return Ok(output);
+            return Ok(if journal {
+                journal_receipt(total, digest.finalize().into())
+            } else {
+                output
+            });
         }
     }
 }
@@ -523,7 +589,37 @@ fn decode_output(bytes: &mut Vec<u8>, finished: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_output;
+    use super::*;
+
+    #[test]
+    fn journal_decodes_across_window_boundaries_and_returns_only_a_receipt() {
+        static BURST: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+        unsafe extern "C" fn read_once() -> *mut c_char {
+            BURST.get().unwrap().as_ptr().cast_mut()
+        }
+        let text = "a".repeat(MAX_CHUNK_BYTES - 1) + "中文\n" + &"z".repeat(MAX_CHUNK_BYTES);
+        BURST.set(CString::new(text.as_str()).unwrap()).unwrap();
+        // Dropping the sender before capture requests only the final drain.
+        let (stop, running) = mpsc::channel();
+        drop(stop);
+        let mut chunks = String::new();
+        let receipt = capture_output(
+            read_once,
+            running,
+            |chunk| {
+                assert!(!chunk.is_empty() && chunk.len() <= MAX_CHUNK_BYTES);
+                chunks.push_str(chunk);
+                Ok(())
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(chunks, text);
+        assert_eq!(
+            receipt,
+            journal_receipt(text.len(), Sha256::digest(text.as_bytes()).into())
+        );
+    }
 
     #[test]
     fn decodes_utf8_across_native_reads_and_replaces_invalid_bytes() {
