@@ -11,16 +11,23 @@ pub struct StataBridgeConfig {
 }
 
 impl StataBridgeConfig {
-    /// Get the configuration file path.
-    pub fn config_path() -> io::Result<PathBuf> {
-        let dirs = ProjectDirs::from("com", "aidea-labs", "stata-bridge").ok_or_else(|| {
+    fn project_dirs() -> io::Result<ProjectDirs> {
+        ProjectDirs::from("com", "aidea-labs", "stata-bridge").ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "Unable to determine configuration directory",
+                "Unable to determine Stata Bridge directories",
             )
-        })?;
+        })
+    }
 
-        Ok(dirs.config_dir().join("config.toml"))
+    /// Get the configuration file path.
+    pub fn config_path() -> io::Result<PathBuf> {
+        Ok(Self::project_dirs()?.config_dir().join("config.toml"))
+    }
+
+    /// Get the application's default directory for persistent data.
+    pub fn data_dir() -> io::Result<PathBuf> {
+        Ok(Self::project_dirs()?.data_dir().to_owned())
     }
 
     /// Load the configuration from disk.
