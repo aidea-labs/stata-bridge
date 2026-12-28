@@ -29,6 +29,9 @@ pub(super) struct RunArgs {
     /// How to read commands and return output.
     #[arg(short, long, value_enum, default_value_t = Transport::Stdio)]
     transport: Transport,
+    /// Start Stata in this directory. Defaults to the current directory.
+    #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+    working_dir: Option<PathBuf>,
     /// Print the local SQLite history path without starting Stata.
     /// Set STATA_BRIDGE_DATA_PATH to override the data directory.
     #[arg(long)]
@@ -69,6 +72,18 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         println!("{}", db.display());
         return Ok(());
     }
+    let working_dir = match args.working_dir {
+        Some(path) => {
+            let directory = path
+                .canonicalize()
+                .map_err(|err| format!("Cannot open --working-dir {}: {err}", path.display()))?;
+            if !directory.is_dir() {
+                return Err(format!("--working-dir is not a directory: {}", path.display()).into());
+            }
+            directory
+        }
+        None => env::current_dir()?,
+    };
     let stata = installation()?;
     let worker = env::current_exe()?.with_file_name("stata-worker");
     if !worker.is_file() {
@@ -78,7 +93,8 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         )
         .into());
     }
-    let config = StataWorkerConfig::new(worker, stata);
+    let mut config = StataWorkerConfig::new(worker, stata);
+    config.current_dir = Some(working_dir.clone());
     let mut history = History::open(&db)?;
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let editor = interactive.then(DefaultEditor::new).transpose()?;
@@ -98,6 +114,7 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         &config.installation,
         session.pid().ok_or("No worker PID")?,
         start,
+        &working_dir,
     )?;
     let outcome = match args.transport {
         Transport::Stdio => stdio(&mut session, &mut history, &active, editor),

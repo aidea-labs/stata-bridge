@@ -155,7 +155,13 @@ impl History {
         })
     }
 
-    pub fn start(&mut self, stata: &StataInstallation, pid: u32, started: i64) -> Result<()> {
+    pub fn start(
+        &mut self,
+        stata: &StataInstallation,
+        pid: u32,
+        started: i64,
+        workspace: &Path,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         let author = whoami::username()
             .ok()
@@ -164,7 +170,7 @@ impl History {
         tx.execute(
             "INSERT INTO workers(session_id,worker_id,pid,workspace,author,stata_path,stata_version,stata_edition,created_at)
              VALUES (?,?,?,?,?,?,?,?,?)",
-            params![self.session, &self.session[..8], pid, env::current_dir()?.to_string_lossy(), author,
+            params![self.session, &self.session[..8], pid, workspace.to_string_lossy(), author,
                     stata.entry_path.to_string_lossy(),stata.version,format!("{:?}",stata.edition),started])?;
         tx.execute("INSERT INTO runs(session_id,run_id,command,status,submitted_at,started_at,finished_at,return_code)
                     VALUES (?1,0,'Stata initialization','Done',?2,?2,?3,0)",params![self.session,started,now()])?;

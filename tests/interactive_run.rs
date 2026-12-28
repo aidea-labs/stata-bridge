@@ -171,6 +171,60 @@ fn execute(root: &Path, args: &[&str], code: &str) -> Output {
 }
 
 #[test]
+fn invalid_working_dir_fails_before_opening_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("file"), "").unwrap();
+    for path in ["missing", "file"] {
+        let output = cli(root)
+            .args(["run", "--working-dir", path])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("--working-dir") && error.contains(path),
+            "{error}"
+        );
+    }
+    assert!(!root.join("data").exists());
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn working_dir_sets_stata_paths_and_initial_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("研究 project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("check.do"), "display 314159\n").unwrap();
+    let out = success(execute(
+        root,
+        &["--working-dir", "研究 project"],
+        "set linesize 255\npwd\nnoisily do check.do\ncd ..\npwd\nexit\n",
+    ));
+    let out_default = success(execute(root, &[], "set linesize 255\npwd\nexit\n"));
+    let project = project.canonicalize().unwrap();
+    let root = root.canonicalize().unwrap();
+    assert!(out.lines().any(|line| Path::new(line) == project), "{out}");
+    assert!(out.lines().any(|line| line == "314159"), "{out}");
+    assert_eq!(Path::new(out.lines().last().unwrap()), root);
+    assert_eq!(Path::new(out_default.trim()), root);
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let workspaces = db
+        .prepare("SELECT workspace FROM workers ORDER BY created_at")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        workspaces,
+        [project.to_string_lossy(), root.to_string_lossy()]
+    );
+}
+
+#[test]
 #[ignore = "requires licensed Stata"]
 fn persistent_state_clean_output_and_one_history_row_per_block() {
     let temp = tempfile::tempdir().unwrap();
