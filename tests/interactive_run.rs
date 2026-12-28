@@ -347,6 +347,87 @@ fn error_is_printed_once_and_does_not_poison_subsequent_input() {
 
 #[test]
 #[ignore = "requires licensed Stata"]
+fn exiting_without_a_command_does_not_record_a_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    success(execute(root, &["--log", "empty.log"], "\nexit\n"));
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let counts: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM workers), (SELECT count(*) FROM runs)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (0, 0));
+    let log = std::fs::read_to_string(root.join("empty.log")).unwrap();
+    assert!(
+        !log.contains("[run 0") && log.ends_with("Session closed\n"),
+        "{log}"
+    );
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn preparation_failure_is_recorded_alongside_initialization() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let scratch = root.join("stata$files");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut child = licensed_cli(root)
+        .env("TMPDIR", scratch)
+        .args(["run", "--log", "failure.log"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let code = "display 123 ///\n + 1";
+    writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
+    let result = child.wait_with_output().unwrap();
+    let error = "Invalid temporary directory for Stata include";
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&result.stderr).trim(), error);
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let runs = db
+        .prepare("SELECT run_id, command, status FROM runs ORDER BY run_id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        runs,
+        [
+            (0, "Stata initialization".into(), "Done".into()),
+            (1, code.into(), "Fail".into())
+        ]
+    );
+    let recorded: String = db
+        .query_row(
+            "SELECT content FROM outputs WHERE run_id=1 AND kind='error'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, error);
+    let log = std::fs::read_to_string(root.join("failure.log")).unwrap();
+    assert!(
+        log.contains(&format!(
+            "[run 0 Done r(0)]\n. {code}\n{error}\n[run 1 Fail]"
+        )),
+        "{log}"
+    );
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
 fn full_multiline_commands_and_do_file_abbreviations_run_in_one_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -649,14 +730,19 @@ exit 1
         interrupt(&child);
         fs::write(root.join("allow-worker-start"), "").unwrap();
         assert_cancelled(child);
-        assert_eq!(
-            runs(root),
-            [("Stata initialization".into(), "Done".into(), Some(0))]
-        );
+        let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+        let counts: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM workers), (SELECT count(*) FROM runs)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 0));
+        let log = fs::read_to_string(root.join("startup.log")).unwrap();
         assert!(
-            fs::read_to_string(root.join("startup.log"))
-                .unwrap()
-                .ends_with("Session closed\n")
+            !log.contains("[run 0") && log.ends_with("Session closed\n"),
+            "{log}"
         );
     }
 

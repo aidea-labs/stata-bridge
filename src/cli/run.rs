@@ -182,12 +182,12 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     }
     control.check()?;
     let mut session = StataSession::spawn_journaled(&config, Default::default())?;
-    history.start(
+    history.remember_start(
         &config.installation,
         session.pid().ok_or("No worker PID")?,
         started.timestamp_micros(),
         &working_dir,
-    )?;
+    );
     let outcome = (|| {
         history.check_log()?;
         control.check()?;
@@ -225,25 +225,24 @@ fn run_command(
     code: &str,
 ) -> Result<i32> {
     control.check()?;
-    let (command, source) = output::prepare(code)?;
+    let prepared = output::prepare(code);
     let submitted = {
         let mut current = control.active.lock().unwrap();
         control.check()?;
-        history.begin(code)?;
-        // SQLite can wait on another writer. Recheck before sending Stata the command.
-        if let Err(err) = control.check() {
-            history.discard_unsubmitted()?;
-            return Err(err.into());
-        }
-        let submitted = output::submit(session, command);
-        if let Ok((task, _)) = &submitted {
-            current.task = Some(task.clone());
-        }
-        submitted
+        history.begin(code, prepared.is_ok(), || {
+            // Recheck after SQLite's writer wait. Cancel before sending any Stata IPC.
+            control.check()?;
+            Ok(prepared.and_then(|(command, source)| {
+                let (task, stream) = output::submit(session, command)?;
+                current.task = Some(task.clone());
+                Ok((task, stream, source))
+            }))
+        })?
     };
     history.mirror_start();
-    let outcome = submitted
-        .and_then(|(task, stream)| output::relay(history, code, source.is_some(), task, stream));
+    let outcome = submitted.and_then(|(task, stream, source)| {
+        output::relay(history, code, source.is_some(), task, stream)
+    });
     let was_interrupted = std::mem::take(&mut *control.active.lock().unwrap()).interrupted;
     match outcome {
         Ok(rc) => {
