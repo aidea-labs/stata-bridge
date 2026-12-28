@@ -1,5 +1,6 @@
 use rustyline::{DefaultEditor, error::ReadlineError};
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::io::{self, BufRead};
 
 #[derive(Default)]
@@ -44,6 +45,16 @@ pub(super) fn read_codeblock(input: &mut impl BufRead) -> io::Result<Option<Stri
         }
         Ok(Some(line))
     })
+}
+
+pub(super) fn command_transcript(code: &str) -> String {
+    let mut transcript = String::new();
+    let mut state = BlockState::default();
+    for line in code.lines() {
+        let _ = writeln!(transcript, "{}{line}", state.prompt());
+        let _ = state.continues(line);
+    }
+    transcript
 }
 
 fn collect_block(
