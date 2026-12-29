@@ -57,6 +57,64 @@ async fn invalid_env_fails_before_handshake() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("STATA_APP_PATH"));
 }
 
+#[tokio::test]
+async fn help_reads_local_documents_without_a_worker() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let app = mock_installation(directory.path());
+    let ado = app.parent().unwrap().join("ado/base/t");
+    fs::create_dir_all(&ado)?;
+    fs::write(
+        ado.join("test_topic.sthlp"),
+        "{smcl}\n{title:Test topic}\nINCLUDE help test_fragment\n",
+    )?;
+    fs::write(ado.join("thelp_alias.maint"), "ttestalias test_topic\n")?;
+    fs::write(
+        ado.join("test_fragment.ihlp"),
+        "{pstd}{cmd:Local help fragment}{p_end}\n",
+    )?;
+
+    let binary = directory.path().join("stata-mcp");
+    fs::copy(env!("CARGO_BIN_EXE_stata-mcp"), &binary)?;
+    let mut server = Command::new(binary)
+        .env("STATA_APP_PATH", app)
+        .env("S_ADO", "BASE")
+        .current_dir(directory.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    assert!(!directory.path().join("stata-worker").exists());
+
+    timeout(Duration::from_secs(10), async {
+        let client = ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap())).await?;
+        let request = |command: &str| {
+            CallToolRequestParams::new("help")
+                .with_arguments(serde_json::from_value(json!({"command":command})).unwrap())
+        };
+        let reply = client.call_tool(request("ttestalias")).await?;
+        assert_ne!(reply.is_error, Some(true));
+        let text = &reply.content[0].as_text().unwrap().text;
+        assert!(
+            text.contains("Test topic") && text.contains("Local help fragment"),
+            "{text}"
+        );
+        assert!(!text.contains("{cmd:") && !text.contains("INCLUDE"));
+
+        let missing = client.call_tool(request("test_topci")).await?;
+        assert_eq!(missing.is_error, Some(true));
+        let diagnostic = &missing.content[0].as_text().unwrap().text;
+        assert!(
+            diagnostic.contains("not found") && diagnostic.contains("Did you mean: test_topic?"),
+            "{diagnostic}"
+        );
+
+        client.cancel().await?;
+        assert!(server.wait().await?.success());
+        Ok(())
+    })
+    .await?
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn auto_selection_persists_and_env_only_overrides_for_one_launch()
@@ -144,6 +202,7 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
         let help = schema("help");
         assert_eq!(help["required"], json!(["command"]));
         assert_eq!(help["properties"]["command"]["type"], "string");
+        assert_eq!(help["properties"].as_object().unwrap().len(), 1);
         for name in ["export_to_dofile", "export_as_log"] {
             let export = schema(name);
             assert!(export["properties"].get("path").is_some());

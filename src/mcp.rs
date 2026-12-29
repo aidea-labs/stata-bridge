@@ -19,6 +19,7 @@ use stata_bridge::{
     StataError, StataSession, StataWorkerConfig,
     config::StataBridgeConfig,
     discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
+    help::HelpCatalog,
 };
 
 #[derive(Clone)]
@@ -34,7 +35,9 @@ struct RunCodeblocksArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct HelpArgs {
+    /// A Stata command, abbreviation, or help topic.
     command: String,
 }
 
@@ -225,9 +228,18 @@ impl StataMcp {
         Ok(Json(summary))
     }
 
-    #[tool(description = "Look up help for a Stata command. Not implemented yet.")]
-    fn help(&self, Parameters(HelpArgs { command: _command }): Parameters<HelpArgs>) -> String {
-        todo!("Return the help text for the requested Stata command")
+    #[tool(description = "Read local Stata help for a command or topic as plain text.")]
+    async fn help(
+        &self,
+        Parameters(HelpArgs { command }): Parameters<HelpArgs>,
+    ) -> Result<String, String> {
+        let installation = self.installation.clone();
+        tokio::task::spawn_blocking(move || {
+            HelpCatalog::from_installation(&installation).lookup(&command)
+        })
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
     }
 
     #[tool(
