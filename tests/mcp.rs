@@ -309,9 +309,13 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        let failed = run(&["display no_such_var", "display 123456"])
-            .await?
-            .into_typed::<serde_json::Value>()?;
+        let failure = run(&["display no_such_var", "display 123456"]).await?;
+        assert_eq!(failure.content.len(), 1);
+        let text = &failure.content[0].as_text().unwrap().text;
+        assert!(text.starts_with(". display no_such_var\n"));
+        assert_eq!(text.matches("r(111);").count(), 1);
+        assert!(!text.contains("123456"));
+        let failed = failure.into_typed::<serde_json::Value>()?;
         assert_eq!(failed["session_id"], session);
         assert_eq!(failed["runs"][0]["run_id"], 3);
         assert_eq!(failed["runs"][0]["return_code"], 111);
@@ -333,13 +337,17 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(last["runs"][0]["run_id"], 4);
         assert_eq!(last["runs"][0]["output"].as_str().unwrap().trim(), "75");
 
-        let large = run(&[r#"quietly {
+        let large_reply = run(&[r#"quietly {
     forvalues i = 1/700 {
         noisily display _dup(40) "预览"
     }
 }"#])
-            .await?
-            .into_typed::<serde_json::Value>()?;
+            .await?;
+        let transcript = &large_reply.content[0].as_text().unwrap().text;
+        assert!(transcript.starts_with(". quietly {\n预览"));
+        assert_eq!(transcript.matches(". quietly {").count(), 1);
+        assert!(transcript.contains("[Output truncated."));
+        let large = large_reply.into_typed::<serde_json::Value>()?;
         let preview = large["runs"][0]["output"].as_str().unwrap();
         assert_eq!(large["runs"][0]["run_id"], 5);
         assert_eq!(large["runs"][0]["status"], "Done");
@@ -432,16 +440,44 @@ async fn run_returns_png_blocks_for_only_the_current_runs()
         for index in [0, 2, 4] {
             assert!(records[index].get("graphs").is_none());
         }
-        assert_eq!(reply.content.len(), 4);
+        assert_eq!(reply.content.len(), 7);
         let text = &reply.content[0].as_text().unwrap().text;
-        assert_eq!(serde_json::from_str::<serde_json::Value>(text)?, *result);
-        assert!(!text.contains("iVBORw0KGgo"));
+        assert_eq!(
+            text,
+            &format!(
+                ". reg mpg price\n{}",
+                records[0]["output"].as_str().unwrap()
+            )
+        );
+        assert!(text.contains("Coefficient"));
+        assert!(!text.contains(r"\n"));
+        assert_eq!(
+            reply.content[1].as_text().unwrap().text,
+            ". scatter mpg price, title(Mileage)\n"
+        );
+        assert_eq!(
+            reply.content[3].as_text().unwrap().text,
+            ". display _N\n74\n"
+        );
+        let failed = &reply.content[4].as_text().unwrap().text;
+        assert_eq!(
+            failed
+                .lines()
+                .filter(|line| line.starts_with(". "))
+                .collect::<Vec<_>>(),
+            [
+                ". scatter price weight, name(Z)",
+                ". scatter mpg weight, name(A)",
+                ". error 459"
+            ]
+        );
+        assert_eq!(failed.matches("r(459);").count(), 1);
         assert_eq!(records[1]["graphs"][0]["title"], "Mileage");
         let db = GraphStore::open(home.path().join(".statamcp/worker.db"))?;
         let stored = db.list(result["session_id"].as_str().unwrap(), None)?;
         assert_eq!(stored.len(), 3);
         for (i, (block, number, name, index)) in
-            [(1, 0, "Graph", 1), (3, 0, "Z", 2), (3, 1, "A", 3)]
+            [(1, 0, "Graph", 2), (3, 0, "Z", 5), (3, 1, "A", 6)]
                 .into_iter()
                 .enumerate()
         {

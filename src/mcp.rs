@@ -5,6 +5,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::{
+    GraphStore, StataError, StataWorkerConfig,
+    config::StataBridgeConfig,
+    discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
+    execution::{
+        ExecutionError, RunFailure, RunInterrupt, RunOptions, RunSession, RunStatus,
+        command_transcript,
+    },
+    help::HelpCatalog,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use directories::BaseDirs;
 use rmcp::{
@@ -18,14 +28,6 @@ use rmcp::{
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
-
-use stata_bridge::{
-    GraphStore, StataError, StataWorkerConfig,
-    config::StataBridgeConfig,
-    discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
-    execution::{ExecutionError, RunFailure, RunInterrupt, RunOptions, RunSession, RunStatus},
-    help::HelpCatalog,
-};
 
 #[derive(Clone)]
 struct StataMcp {
@@ -116,16 +118,57 @@ struct RunResult {
 }
 
 const MAX_RUN_OUTPUT_BYTES: usize = 64 * 1024;
-// Leave room for the structured result and its text copy on the stdio transport.
+// Leave room for the structured result and Stata transcript on the stdio transport.
 const MAX_IMAGE_DATA_BYTES: usize = 8 * 1024 * 1024;
 const PNG_WIDTH: u32 = 1200;
 
+impl RunRecord {
+    fn transcript(&self) -> String {
+        // A multiline include can already contain commands interleaved with results.
+        let output = self.output.trim_start_matches('\n');
+        let echoed = self.command.contains(['\r', '\n'])
+            && output
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix(". "))
+                == self.command.lines().next();
+        let mut text = if echoed {
+            output.to_owned()
+        } else {
+            let mut transcript = command_transcript(&self.command);
+            transcript.push_str(&self.output);
+            transcript
+        };
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if self.output_truncated {
+            text.push_str("[Output truncated. Full output is available in SQLite.]\n");
+        }
+        if let Some(error) = &self.error {
+            text.push_str(error);
+            text.push('\n');
+        } else if let Some(rc) = self.return_code.filter(|&rc| rc != 0) {
+            let message = format!("r({rc});\n");
+            // Both the failed command and its enclosing include can report the same code.
+            if echoed && text.ends_with(&message.repeat(2)) {
+                text.truncate(text.len() - message.len());
+            } else if !text.trim_end().ends_with(message.trim_end()) {
+                text.push_str(&message);
+            }
+        }
+        text
+    }
+}
+
 impl RunResult {
     fn into_tool_result(mut self, store: &GraphStore) -> Result<CallToolResult, ExecutionError> {
-        let mut images = Vec::new();
+        let mut content = Vec::new();
         let mut remaining = MAX_IMAGE_DATA_BYTES;
         for run in &mut self.runs {
-            let Some(id) = run.run_id else { continue };
+            // Skipped commands remain in structuredContent only.
+            content.push(ContentBlock::text(run.transcript()));
+            let Some(id) = run.run_id else { break };
             match store.capture_errors(&self.session_id, id) {
                 Ok(errors) => run.graph_errors = errors,
                 Err(error) => run.graph_errors.push(error.to_string()),
@@ -147,17 +190,19 @@ impl RunResult {
                 };
                 match png_preview(store, &graph.graph_id, &mut remaining) {
                     Ok(image) => {
-                        // CallToolResult::structured places the JSON text at content[0].
-                        images.push(image);
-                        graph.content_index = Some(images.len());
+                        graph.content_index = Some(content.len());
+                        content.push(image);
                     }
                     Err(error) => graph.preview_error = Some(error.to_string()),
                 }
                 run.graphs.push(graph);
             }
+            if !matches!(run.status, BlockStatus::Done) {
+                break;
+            }
         }
-        let mut result = CallToolResult::structured(serde_json::to_value(self)?);
-        result.content.extend(images);
+        let mut result = CallToolResult::success(content);
+        result.structured_content = Some(serde_json::to_value(self)?);
         Ok(result)
     }
 }
@@ -473,8 +518,9 @@ impl ServerHandler for StataMcp {
     }
 }
 
+/// Run the Stata MCP server on this process's standard streams until disconnect.
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run_stdio() -> Result<(), ExecutionError> {
     // stdout is reserved for MCP messages. Send diagnostics to stderr.
     let mcp = StataMcp::new()?;
     let server = mcp.clone().serve(stdio()).await?;

@@ -18,7 +18,7 @@ pub fn read_codeblock(input: &mut impl BufRead) -> io::Result<Option<String>> {
     })
 }
 
-pub(super) fn command_transcript(code: &str) -> String {
+pub(crate) fn command_transcript(code: &str) -> String {
     let mut transcript = String::new();
     let mut state = BlockState::default();
     for line in code.lines() {

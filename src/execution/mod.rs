@@ -19,6 +19,7 @@ use std::{
     },
 };
 
+pub(crate) use input::command_transcript;
 pub use input::{collect_block, read_codeblock};
 
 /// An error from the worker, history database, log, or a caller's output sink.

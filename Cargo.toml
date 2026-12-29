@@ -46,4 +46,4 @@ path = "src/main.rs"
 
 [[bin]]
 name = "stata-mcp"
-path = "src/mcp.rs"
+path = "src/bin/stata-mcp.rs"
