@@ -2,7 +2,7 @@ use std::{
     env, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -11,7 +11,7 @@ use crate::{
     config::StataBridgeConfig,
     discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
     execution::{
-        ExecutionError, RunFailure, RunInterrupt, RunOptions, RunSession, RunStatus,
+        ExecutionError, RunFailure, RunHistory, RunInterrupt, RunOptions, RunSession, RunStatus,
         command_transcript,
     },
     help::HelpCatalog,
@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 struct StataMcp {
     installation: StataInstallation,
     session: Arc<Mutex<Option<RunSession>>>,
+    history: Arc<OnceLock<RunHistory>>,
     interrupt: RunInterrupt,
     tasks: TaskManager,
 }
@@ -356,6 +357,7 @@ impl StataMcp {
         Ok(Self {
             installation: Self::select_stata()?,
             session: Arc::default(),
+            history: Arc::default(),
             interrupt: RunInterrupt::default(),
             tasks: TaskManager::new(),
         })
@@ -433,10 +435,12 @@ impl StataMcp {
         let dirs = BaseDirs::new().ok_or("Unable to locate the Stata-MCP home directory")?;
         let options = RunOptions::new(dirs.home_dir().join(".statamcp/worker.db"))
             .with_interrupt(self.interrupt.clone());
-        RunSession::spawn(
+        let session = RunSession::spawn(
             &StataWorkerConfig::new(executable, self.installation.clone()),
             options,
-        )
+        )?;
+        self.history.get_or_init(|| session.history());
+        Ok(session)
     }
 
     fn finish_worker(&self) -> Result<(), ExecutionError> {
@@ -549,13 +553,24 @@ impl StataMcp {
     }
 
     #[tool(
-        description = "Export commands and output to a log. Default: .statamcp/stata-logs/YYYY-MM-DD_HH-MM-SS.log. Not implemented yet."
+        description = "Export this session's finished Stata commands and full text output, including errors and interruptions, to a new log. Defaults to .statamcp/stata-logs/YYYY-MM-DD_HH-MM-SS.log in the starting directory. Returns the absolute path."
     )]
-    fn export_as_log(
+    async fn export_as_log(
         &self,
-        Parameters(ExportArgs { path: _path }): Parameters<ExportArgs>,
-    ) -> Json<PathBuf> {
-        todo!("Write commands and output to the supplied path or a timestamped log file")
+        Parameters(ExportArgs { path }): Parameters<ExportArgs>,
+    ) -> Result<Json<PathBuf>, String> {
+        let history = self
+            .history
+            .get()
+            .cloned()
+            .ok_or("No finished Stata commands to export in this session.")?;
+        tokio::task::spawn_blocking(move || {
+            history.export_log(path.as_deref(), Path::new(".statamcp/stata-logs"))
+        })
+        .await
+        .map_err(|err| err.to_string())?
+        .map(Json)
+        .map_err(|err| err.to_string())
     }
 
     #[tool(description = "Save an idle worker's process state. Not implemented yet.")]

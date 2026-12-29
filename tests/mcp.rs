@@ -232,6 +232,11 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
             )
             .await?;
         assert_eq!(empty.is_error, Some(true));
+        let export = client
+            .call_tool(CallToolRequestParams::new("export_as_log"))
+            .await?;
+        assert_eq!(export.is_error, Some(true));
+        assert!(!home.path().join(".statamcp/stata-logs").exists());
         assert!(!home.path().join(".statamcp/worker.db").exists());
 
         client.cancel().await?;
@@ -342,7 +347,7 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         noisily display _dup(40) "预览"
     }
 }"#])
-            .await?;
+        .await?;
         let transcript = &large_reply.content[0].as_text().unwrap().text;
         assert!(transcript.starts_with(". quietly {\n预览"));
         assert_eq!(transcript.matches(". quietly {").count(), 1);
@@ -353,6 +358,37 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(large["runs"][0]["status"], "Done");
         assert_eq!(large["runs"][0]["output_truncated"], true);
         assert!(!preview.is_empty() && preview.len() <= 64 * 1024);
+
+        let export = || client.call_tool(CallToolRequestParams::new("export_as_log"));
+        let (a, b) = tokio::try_join!(export(), export())?;
+        let path = a.into_typed::<PathBuf>()?;
+        let other = b.into_typed::<PathBuf>()?;
+        assert!(path.is_absolute());
+        assert_ne!(path, other);
+        assert_eq!(
+            path.parent().unwrap(),
+            dir.path().join(".statamcp/stata-logs").canonicalize()?
+        );
+        let log = fs::read_to_string(&path)?;
+        assert!(log.contains(". sysuse auto, clear"));
+        assert!(log.contains(". display no_such_var\n"));
+        assert!(log.contains("r(111);"));
+        assert!(log.contains(". display _N + 1\n75"));
+        assert!(log.contains("closed on:"));
+        assert!(!log.contains(". display 123456"));
+        assert!(!log.contains("Stata initialization"));
+        assert!(!log.contains("[Output truncated."));
+        let custom =
+            || {
+                client.call_tool(CallToolRequestParams::new("export_as_log").with_arguments(
+                    serde_json::from_value(json!({"path":"logs/分析.log"})).unwrap(),
+                ))
+            };
+        let explicit = custom().await?.into_typed::<PathBuf>()?;
+        assert_eq!(explicit, dir.path().canonicalize()?.join("logs/分析.log"));
+        let original = fs::read(&explicit)?;
+        assert_eq!(custom().await?.is_error, Some(true));
+        assert_eq!(fs::read(explicit)?, original);
 
         assert_eq!(children(), worker);
         client.cancel().await?;
@@ -387,12 +423,17 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
             [session],
             |row| row.get::<_, bool>(0)
         )?);
-        let stored: usize = db.query_row(
-            "SELECT sum(length(CAST(content AS BLOB))) FROM outputs WHERE session_id=? AND run_id=5",
+        // Stata can wrap a line between the two characters of 预览.
+        // Compare the complete journal stream, including its continuation prompts.
+        let stored: String = db.query_row(
+            "SELECT group_concat(content,'') FROM
+             (SELECT content FROM outputs WHERE session_id=? AND run_id=5 ORDER BY sequence)",
             [session],
             |row| row.get(0),
         )?;
-        assert!(stored > 64 * 1024 && stored > preview.len());
+        assert!(stored.len() > 64 * 1024 && stored.len() > preview.len());
+        assert!(log.contains(&stored));
+        assert!(fs::read_to_string(other)?.contains(&stored));
         Ok(())
     })
     .await?
@@ -576,6 +617,13 @@ async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
         let CallToolResponse::Task(queued) = run(&["clear"]).await? else {
             panic!("expected queued task")
         };
+        let export = || client.call_tool(CallToolRequestParams::new("export_as_log"));
+        let during = timeout(Duration::from_secs(5), export())
+            .await??
+            .into_typed::<PathBuf>()?;
+        let log = fs::read_to_string(during)?;
+        assert!(log.contains("scatter mpg price"));
+        assert!(!log.contains("sleep 45000"));
         for task in [queued.task, active.task] {
             let id = task.task_id;
             assert_eq!(
@@ -612,6 +660,9 @@ async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
         assert_eq!(result["session_id"], session);
         assert_eq!(result["runs"][0]["run_id"], 4);
         assert_eq!(result["runs"][0]["output"].as_str().unwrap().trim(), "74");
+        let after = fs::read_to_string(export().await?.into_typed::<PathBuf>()?)?;
+        assert!(after.contains(". sleep 45000"));
+        assert!(!after.contains(". clear\n"));
         client.cancel().await?;
         assert!(server.wait().await?.success());
         let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;

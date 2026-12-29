@@ -19,6 +19,7 @@ use std::{
     },
 };
 
+pub use history::RunHistory;
 pub(crate) use input::command_transcript;
 pub use input::{collect_block, read_codeblock};
 
@@ -219,6 +220,11 @@ impl RunSession {
     /// The full identifier used by the SQLite history tables.
     pub fn session_id(&self) -> &str {
         self.history.session_id()
+    }
+
+    /// Read finished runs without borrowing the live worker.
+    pub fn history(&self) -> RunHistory {
+        self.history.reader()
     }
 
     /// Query archived graphs by session and run, including after shutdown.

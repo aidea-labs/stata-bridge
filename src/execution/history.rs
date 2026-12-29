@@ -3,7 +3,7 @@ use super::{Result, RunStatus};
 use crate::discovery::StataInstallation;
 use crate::graphics::{GraphBatch, GraphStore, store};
 use chrono::{DateTime, Local};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io,
@@ -52,12 +52,76 @@ fn now() -> i64 {
 
 pub(super) struct History {
     pub(super) store: GraphStore,
+    database: PathBuf,
     session: String,
     startup: Option<Startup>,
     run: u64,
     sequence: u64,
     log: Option<SessionLog>,
     log_error: Option<io::Error>,
+}
+
+/// A session-scoped reader that can be used while the worker is busy.
+#[derive(Clone)]
+pub struct RunHistory {
+    database: PathBuf,
+    session_id: String,
+}
+
+impl RunHistory {
+    /// Export a new text log relative to the session's original working directory.
+    pub fn export_as_log(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        self.export_log(Some(path.as_ref()), Path::new("."))
+    }
+
+    pub(crate) fn export_log(
+        &self,
+        requested: Option<&Path>,
+        default_dir: &Path,
+    ) -> Result<PathBuf> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut db = Connection::open_with_flags(&self.database, flags)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        // One SQLite snapshot keeps runs and their output chunks consistent.
+        let tx = db.transaction()?;
+        let (workspace, started): (String, i64) = tx.query_row(
+            "SELECT workspace, created_at FROM workers WHERE session_id=?1
+             AND EXISTS (SELECT 1 FROM runs WHERE session_id=?1 AND run_id>0 AND finished_at IS NOT NULL)",
+            [&self.session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or("No finished Stata commands to export in this session.")?;
+        let started = DateTime::from_timestamp_micros(started)
+            .ok_or("Invalid session start time")?
+            .with_timezone(&Local);
+        let workspace = PathBuf::from(workspace);
+        let requested = requested.map(|path| workspace.join(path));
+        let mut commands = tx.prepare(
+            "SELECT run_id, command FROM runs
+             WHERE session_id=? AND run_id>0 AND finished_at IS NOT NULL ORDER BY run_id",
+        )?;
+        let mut outputs = tx.prepare(
+            "SELECT content FROM outputs WHERE session_id=? AND run_id=?
+             AND kind IN ('text','error') ORDER BY sequence",
+        )?;
+        SessionLog::export(
+            requested.as_deref(),
+            &workspace.join(default_dir),
+            &started,
+            &self.session_id,
+            |log| {
+                let mut runs = commands.query([&self.session_id])?;
+                while let Some(run) = runs.next()? {
+                    let run_id: u64 = run.get(0)?;
+                    log.write_command(run.get_ref(1)?.as_str()?)?;
+                    let mut chunks = outputs.query(params![self.session_id, run_id])?;
+                    while let Some(chunk) = chunks.next()? {
+                        log.write_output(chunk.get_ref(0)?.as_str()?)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
 }
 
 struct Startup {
@@ -165,6 +229,7 @@ impl History {
         getrandom::fill(&mut nonce).map_err(io::Error::other)?;
         Ok(Self {
             store: GraphStore::open(path)?,
+            database: fs::canonicalize(path)?,
             session: format!("{:032x}", u128::from_be_bytes(nonce)),
             startup: None,
             run: 0,
@@ -215,6 +280,13 @@ impl History {
 
     pub fn session_id(&self) -> &str {
         &self.session
+    }
+
+    pub fn reader(&self) -> RunHistory {
+        RunHistory {
+            database: self.database.clone(),
+            session_id: self.session.clone(),
+        }
     }
 
     /// Commit initialization and the first command in the same transaction.
