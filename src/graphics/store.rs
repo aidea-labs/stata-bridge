@@ -47,6 +47,16 @@ pub struct GraphStore {
 }
 
 impl GraphStore {
+    /// Capture failures may exist even when no graph could be archived.
+    pub fn capture_errors(&self, session_id: &str, run_id: u64) -> Result<Vec<String>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT content FROM outputs WHERE session_id=? AND run_id=? AND kind='graph_error'
+             ORDER BY sequence",
+        )?;
+        let rows = query.query_map(params![session_id, run_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn list(&self, session_id: &str, run_id: Option<u64>) -> Result<Vec<GraphRecord>> {
         let mut query = self.db.prepare_cached(
             "SELECT g.graph_id,g.run_id,g.sequence,g.name,g.title,g.family,g.graph_command,

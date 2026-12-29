@@ -10,13 +10,17 @@ use directories::BaseDirs;
 use rmcp::{
     Json, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{Icon, Implementation, JsonObject, ServerCapabilities, ServerConfig},
+    model::{
+        CallToolResult, ContentBlock, Icon, Implementation, JsonObject, ServerCapabilities,
+        ServerConfig,
+    },
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
+
 use stata_bridge::{
-    StataError, StataWorkerConfig,
+    GraphStore, StataError, StataWorkerConfig,
     config::StataBridgeConfig,
     discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
     execution::{ExecutionError, RunFailure, RunInterrupt, RunOptions, RunSession, RunStatus},
@@ -76,6 +80,18 @@ impl From<RunStatus> for BlockStatus {
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
+struct RunGraph {
+    graph_id: String,
+    sequence: u64,
+    name: Option<String>,
+    title: Option<String>,
+    /// Zero-based index in the MCP content array. Null if the preview was unavailable.
+    content_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_error: Option<String>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
 struct RunRecord {
     /// SQLite run ID. Absent when the block was never admitted.
     run_id: Option<u64>,
@@ -85,6 +101,10 @@ struct RunRecord {
     output: String,
     /// The terminal output is preserved in SQLite when this preview is clipped.
     output_truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    graphs: Vec<RunGraph>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    graph_errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -96,6 +116,66 @@ struct RunResult {
 }
 
 const MAX_RUN_OUTPUT_BYTES: usize = 64 * 1024;
+// Leave room for the structured result and its text copy on the stdio transport.
+const MAX_IMAGE_DATA_BYTES: usize = 8 * 1024 * 1024;
+const PNG_WIDTH: u32 = 1200;
+
+impl RunResult {
+    fn into_tool_result(mut self, store: &GraphStore) -> Result<CallToolResult, ExecutionError> {
+        let mut images = Vec::new();
+        let mut remaining = MAX_IMAGE_DATA_BYTES;
+        for run in &mut self.runs {
+            let Some(id) = run.run_id else { continue };
+            match store.capture_errors(&self.session_id, id) {
+                Ok(errors) => run.graph_errors = errors,
+                Err(error) => run.graph_errors.push(error.to_string()),
+            }
+            let records = store
+                .list(&self.session_id, Some(id))
+                .unwrap_or_else(|error| {
+                    run.graph_errors.push(error.to_string());
+                    Vec::new()
+                });
+            for record in records {
+                let mut graph = RunGraph {
+                    graph_id: record.graph_id,
+                    sequence: record.sequence,
+                    name: record.name,
+                    title: record.title,
+                    content_index: None,
+                    preview_error: None,
+                };
+                match png_preview(store, &graph.graph_id, &mut remaining) {
+                    Ok(image) => {
+                        // CallToolResult::structured places the JSON text at content[0].
+                        images.push(image);
+                        graph.content_index = Some(images.len());
+                    }
+                    Err(error) => graph.preview_error = Some(error.to_string()),
+                }
+                run.graphs.push(graph);
+            }
+        }
+        let mut result = CallToolResult::structured(serde_json::to_value(self)?);
+        result.content.extend(images);
+        Ok(result)
+    }
+}
+
+fn png_preview(
+    store: &GraphStore,
+    graph_id: &str,
+    remaining: &mut usize,
+) -> Result<ContentBlock, ExecutionError> {
+    const LIMIT: &str = "PNG omitted because the response image limit was reached. The graph is archived in SQLite.";
+    if *remaining == 0 {
+        return Err(LIMIT.into());
+    }
+    let bytes = store.get(graph_id)?.to_png(PNG_WIDTH)?;
+    let size = base64::encoded_len(bytes.len(), true).ok_or(LIMIT)?;
+    *remaining = remaining.checked_sub(size).ok_or(LIMIT)?;
+    Ok(ContentBlock::image(STANDARD.encode(bytes), "image/png"))
+}
 
 fn run_batch(session: &mut RunSession, codeblocks: Vec<String>) -> RunResult {
     let mut runs = Vec::with_capacity(codeblocks.len());
@@ -110,6 +190,8 @@ fn run_batch(session: &mut RunSession, codeblocks: Vec<String>) -> RunResult {
                 return_code: None,
                 output: String::new(),
                 output_truncated: false,
+                graphs: Vec::new(),
+                graph_errors: Vec::new(),
                 error: Some("Skipped after an earlier block failed or was interrupted.".into()),
             });
             continue;
@@ -157,6 +239,8 @@ fn run_batch(session: &mut RunSession, codeblocks: Vec<String>) -> RunResult {
             return_code,
             output,
             output_truncated,
+            graphs: Vec::new(),
+            graph_errors: Vec::new(),
             error,
         });
     }
@@ -289,17 +373,20 @@ impl StataMcp {
 #[tool_router]
 impl StataMcp {
     #[tool(
-        description = "Run Stata code blocks in order in a persistent session. Return run IDs and output. Stop at the first failure."
+        description = "Run Stata code blocks in order in a persistent session. Return run IDs, text output and PNG previews of graphs created or edited by each block. Stop at the first failure.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<RunResult>()
     )]
     async fn run(
         &self,
         Parameters(RunArgs { codeblocks }): Parameters<RunArgs>,
-    ) -> Result<Json<RunResult>, String> {
+    ) -> Result<CallToolResult, String> {
         if codeblocks.is_empty() || codeblocks.iter().any(|block| block.trim().is_empty()) {
             return Err("Provide at least one code block, and leave no block empty.".into());
         }
-        self.with_session(move |session| Ok(Json(run_batch(session, codeblocks))))
-            .await
+        self.with_session(move |session| {
+            run_batch(session, codeblocks).into_tool_result(session.graphs())
+        })
+        .await
     }
 
     #[tool(description = "Return observation and variable counts for the current Stata dataset.")]

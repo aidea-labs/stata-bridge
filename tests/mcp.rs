@@ -194,6 +194,10 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
                 .unwrap()
                 .input_schema
         };
+        let run_tool = tools.iter().find(|tool| tool.name == "run").unwrap();
+        let result = run_tool.output_schema.as_ref().expect("run output schema");
+        assert_eq!(result["properties"]["runs"]["type"], "array");
+        assert!(serde_json::to_string(result)?.contains("content_index"));
         let run = schema("run");
         assert_eq!(run["required"], json!(["codeblocks"]));
         let blocks = &run["properties"]["codeblocks"];
@@ -381,6 +385,91 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
             |row| row.get(0),
         )?;
         assert!(stored > 64 * 1024 && stored > preview.len());
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires a licensed Stata installation"]
+async fn run_returns_png_blocks_for_only_the_current_runs()
+-> Result<(), stata_bridge::execution::ExecutionError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use resvg::tiny_skia::Pixmap;
+    use stata_bridge::GraphStore;
+
+    let home = tempfile::tempdir()?;
+    let mut server = isolated(home.path())
+        .env(
+            "STATA_APP_PATH",
+            std::env::var_os("STATA_APP_PATH")
+                .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into()),
+        )
+        .spawn()?;
+    timeout(Duration::from_secs(60), async {
+        let client = ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap())).await?;
+        let run = |blocks: &[&str]| {
+            client.call_tool(
+                CallToolRequestParams::new("run")
+                    .with_arguments(serde_json::from_value(json!({"codeblocks":blocks})).unwrap()),
+            )
+        };
+        run(&["sysuse auto, clear"]).await?;
+        let reply = run(&[
+            "reg mpg price",
+            "scatter mpg price, title(Mileage)",
+            "display _N",
+            "scatter price weight, name(Z)\nscatter mpg weight, name(A)\nerror 459",
+            "scatter price mpg",
+        ])
+        .await?;
+        let result = reply.structured_content.as_ref().unwrap();
+        let records = result["runs"].as_array().unwrap();
+        assert_eq!(records[2]["output"].as_str().unwrap().trim(), "74");
+        assert_eq!(records[3]["return_code"], 459);
+        assert!(records[4]["run_id"].is_null());
+        for index in [0, 2, 4] {
+            assert!(records[index].get("graphs").is_none());
+        }
+        assert_eq!(reply.content.len(), 4);
+        let text = &reply.content[0].as_text().unwrap().text;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(text)?, *result);
+        assert!(!text.contains("iVBORw0KGgo"));
+        assert_eq!(records[1]["graphs"][0]["title"], "Mileage");
+        let db = GraphStore::open(home.path().join(".statamcp/worker.db"))?;
+        let stored = db.list(result["session_id"].as_str().unwrap(), None)?;
+        assert_eq!(stored.len(), 3);
+        for (i, (block, number, name, index)) in
+            [(1, 0, "Graph", 1), (3, 0, "Z", 2), (3, 1, "A", 3)]
+                .into_iter()
+                .enumerate()
+        {
+            let graph = &records[block]["graphs"][number];
+            assert_eq!(graph["name"], name);
+            assert_eq!(graph["graph_id"], stored[i].graph_id);
+            assert_eq!(graph["sequence"], number + 1);
+            assert_eq!(records[block]["run_id"], stored[i].run_id);
+            assert_eq!(graph["content_index"], index);
+            let image = reply.content[index].as_image().expect("MCP image");
+            assert_eq!(image.mime_type, "image/png");
+            let bytes = STANDARD.decode(&image.data)?;
+            let png = Pixmap::decode_png(&bytes)?;
+            assert_eq!(png.width(), 1200);
+            assert_eq!(bytes, db.get(&stored[i].graph_id)?.to_png(1200)?);
+        }
+        let plain = run(&["display _N + 1"]).await?;
+        assert_eq!(plain.content.len(), 1);
+        let next = plain.into_typed::<serde_json::Value>()?;
+        assert_eq!(next["runs"][0]["run_id"], 6);
+        assert!(next["runs"][0].get("graphs").is_none());
+        assert_eq!(next["runs"][0]["output"].as_str().unwrap().trim(), "75");
+        assert!(!fs::read_dir(home.path())?.flatten().any(|file| matches!(
+            file.path().extension().and_then(|x| x.to_str()),
+            Some("gph" | "svg" | "png")
+        )));
+        client.cancel().await?;
+        assert!(server.wait().await?.success());
         Ok(())
     })
     .await?
