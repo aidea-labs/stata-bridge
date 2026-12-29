@@ -65,14 +65,23 @@ pub trait StataDiscovery {
         &self,
         installations: &[StataInstallation],
     ) -> Option<StataInstallation> {
+        self.select_matching_installation(installations, &|installation| {
+            installation
+                .library
+                .as_ref()
+                .is_some_and(|path| path.is_file())
+        })
+    }
+
+    /// Prefer the newest installation with the resources needed by a caller.
+    fn select_matching_installation(
+        &self,
+        installations: &[StataInstallation],
+        matches: &dyn Fn(&StataInstallation) -> bool,
+    ) -> Option<StataInstallation> {
         installations
             .iter()
-            .filter(|installation| {
-                installation
-                    .library
-                    .as_ref()
-                    .is_some_and(|path| path.is_file())
-            })
+            .filter(|installation| matches(installation))
             .max_by_key(|installation| installation.selection_key())
             .cloned()
     }
