@@ -109,6 +109,7 @@ fn control(
     execute: mpsc::SyncSender<Task>,
     interrupt: Result<StataInterruptHandle, String>,
     streaming_supported: bool,
+    stream_version: u32,
     graphics_supported: bool,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(input);
@@ -139,13 +140,13 @@ fn control(
                 streaming_protocol_version,
                 ..
             } => {
-                if *streaming_protocol_version != Some(STREAMING_PROTOCOL_VERSION) {
+                if *streaming_protocol_version != Some(stream_version) {
                     let message = match streaming_protocol_version {
                         Some(version) => format!(
-                            "Requested streaming protocol version {version}; required version is {STREAMING_PROTOCOL_VERSION}"
+                            "Requested streaming protocol version {version}; required version is {stream_version}"
                         ),
                         None => format!(
-                            "Streaming request must select streaming protocol version {STREAMING_PROTOCOL_VERSION}"
+                            "Streaming request must select streaming protocol version {stream_version}"
                         ),
                     };
                     connection.respond(id, error("unsupported_streaming_protocol", message));
@@ -339,6 +340,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string());
 
     let streaming = runtime.supports_streaming();
+    // A normal SDK worker only offers v1. The CLI opts in before startup;
+    // each command must explicitly select the offered version as well.
+    let journal = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--journal-stream");
+    let stream_version = if journal {
+        JOURNAL_STREAMING_PROTOCOL_VERSION
+    } else {
+        STREAMING_PROTOCOL_VERSION
+    };
     // The pipe paths and native commands were verified on the same installed
     // runtime used by the streaming capability check.
     let mut session_id = [0; 16];
@@ -348,7 +359,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         WorkerMessage::Event(Event {
             version: PROTOCOL_VERSION,
             streaming: Some(streaming),
-            streaming_protocol_version: streaming.then_some(STREAMING_PROTOCOL_VERSION),
+            streaming_protocol_version: streaming.then_some(stream_version),
             graphics_protocol_version: graphics.then_some(GRAPHICS_PROTOCOL_VERSION),
             event: EventKind::Ready {
                 pid: std::process::id(),
@@ -382,7 +393,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (execute, commands) = mpsc::sync_channel(1);
     let control_thread = thread::Builder::new().name("stata-control".into()).spawn({
         let connection = Arc::clone(&connection);
-        move || control(&connection, input, execute, interrupt, streaming, graphics)
+        move || {
+            control(
+                &connection,
+                input,
+                execute,
+                interrupt,
+                streaming,
+                stream_version,
+                graphics,
+            )
+        }
     })?;
 
     let mut graphs = GraphStore::new(session_id);
@@ -401,7 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut sequence = 0;
                 let result = unsafe {
                     if streaming {
-                        runtime.execute_streaming(&command, on_start, |output| {
+                        let emit = |output: &str| {
                             connection.event(EventKind::OutputChunk(OutputChunk {
                                 task_id: id,
                                 sequence,
@@ -409,7 +430,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }));
                             sequence += 1;
                             Ok(())
-                        })
+                        };
+                        if journal {
+                            runtime.execute_journaled(&command, on_start, emit)
+                        } else {
+                            runtime.execute_streaming(&command, on_start, emit)
+                        }
                     } else {
                         runtime.execute_with_start(&command, on_start)
                     }

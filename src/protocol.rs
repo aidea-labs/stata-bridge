@@ -8,6 +8,19 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Version of the negotiated streaming protocol with an explicit OutputEnd.
 pub const STREAMING_PROTOCOL_VERSION: u32 = 1;
 
+/// Opt-in journal mode. Execution.output is a versioned length/digest
+/// receipt instead of a second copy of the UTF-8 stream.
+#[doc(hidden)]
+pub const JOURNAL_STREAMING_PROTOCOL_VERSION: u32 = 2;
+
+pub(crate) fn journal_receipt(bytes: usize, digest: [u8; 32]) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    format!(
+        "journal-v{JOURNAL_STREAMING_PROTOCOL_VERSION}:{bytes}:sha256:{}",
+        STANDARD.encode(digest)
+    )
+}
+
 /// Version of the negotiated fileless graphics protocol.
 pub const GRAPHICS_PROTOCOL_VERSION: u32 = 2;
 
@@ -234,4 +247,5 @@ pub struct OutputChunk {
 
 pub(crate) const MAX_CHUNK_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_JOURNAL_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_STREAM_CHUNKS: u64 = 65_536;
