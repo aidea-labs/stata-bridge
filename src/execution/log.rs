@@ -1,4 +1,4 @@
-use super::input::command_transcript;
+use super::{export::dated_path, input::command_transcript};
 use chrono::{DateTime, Local};
 use std::{
     fs::{DirBuilder, File, OpenOptions, TryLockError},
@@ -112,7 +112,7 @@ impl SessionLog {
             DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
             let mut suffix = 1;
             loop {
-                let path = dated_path(&dir, started, suffix);
+                let path = dated_path(&dir, started, suffix, "log");
                 match options().create_new(true).open(&path) {
                     Ok(file) => break (path, file),
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => suffix += 1,
@@ -128,7 +128,7 @@ impl SessionLog {
         Self::start(file, path, started, session_id)
     }
 
-    fn start(
+    pub(super) fn start(
         mut file: File,
         path: PathBuf,
         started: &DateTime<Local>,
@@ -180,46 +180,6 @@ impl SessionLog {
         Ok(log)
     }
 
-    /// Build a complete log privately. Only publish it after the footer and sync
-    /// succeed, and never append a second copy of history to an existing file.
-    pub(super) fn export(
-        requested: Option<&Path>,
-        directory: &Path,
-        started: &DateTime<Local>,
-        session_id: &str,
-        mut write: impl FnMut(&mut Self) -> super::Result<()>,
-    ) -> super::Result<PathBuf> {
-        let now = Local::now();
-        let mut suffix = 1;
-        loop {
-            let path =
-                requested.map_or_else(|| dated_path(directory, &now, suffix), Path::to_owned);
-            let parent = path.parent().ok_or("Expected a log file path")?;
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-            if path.symlink_metadata().is_ok() {
-                if requested.is_some() {
-                    return Err(format!("Log already exists: {}", path.display()).into());
-                }
-                suffix += 1;
-                continue;
-            }
-            let (file, temporary) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
-            let mut log = Self::start(file, path.clone(), started, session_id)?;
-            write(&mut log)?;
-            log.close()?;
-            match temporary.persist_noclobber(&path) {
-                Ok(()) => return Ok(path),
-                Err(e) if requested.is_none() && e.error.kind() == io::ErrorKind::AlreadyExists => {
-                    suffix += 1;
-                }
-                Err(e) => return Err(e.error.into()),
-            }
-        }
-    }
-
     fn write_metadata(&mut self, label: &str, time: &DateTime<Local>) -> io::Result<()> {
         let date = time.format(LOG_TIMESTAMP).to_string();
         self.write_output(&format!(
@@ -269,14 +229,5 @@ impl SessionLog {
         self.write_metadata("closed on", &Local::now())?;
         self.write_output(&format!("{RULE}\n"))?;
         self.file.sync_data()
-    }
-}
-
-fn dated_path(dir: &Path, time: &DateTime<Local>, suffix: usize) -> PathBuf {
-    let stamp = time.format("%Y-%m-%d_%H-%M-%S");
-    if suffix == 1 {
-        dir.join(format!("{stamp}.log"))
-    } else {
-        dir.join(format!("{stamp}-{suffix}.log"))
     }
 }

@@ -11,8 +11,8 @@ use crate::{
     config::StataBridgeConfig,
     discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
     execution::{
-        ExecutionError, RunFailure, RunHistory, RunInterrupt, RunOptions, RunSession, RunStatus,
-        SubmittedBatch, command_transcript,
+        ExecutionError, ExportFormat, RunFailure, RunHistory, RunInterrupt, RunOptions, RunSession,
+        RunStatus, SubmittedBatch, command_transcript,
     },
     help::HelpCatalog,
 };
@@ -466,6 +466,29 @@ impl StataMcp {
         Ok(())
     }
 
+    async fn export_history(
+        &self,
+        format: ExportFormat,
+        path: Option<PathBuf>,
+    ) -> Result<Json<PathBuf>, String> {
+        let history = self
+            .history
+            .get()
+            .cloned()
+            .ok_or("No finished Stata commands to export in this session.")?;
+        let directory = match format {
+            ExportFormat::DoFile => ".statamcp/do-files",
+            ExportFormat::Log => ".statamcp/stata-logs",
+        };
+        tokio::task::spawn_blocking(move || {
+            history.export(format, path.as_deref(), Path::new(directory))
+        })
+        .await
+        .map_err(|err| err.to_string())?
+        .map(Json)
+        .map_err(|err| err.to_string())
+    }
+
     fn task_manager(&self, context: &RequestContext<RoleServer>) -> Option<&TaskManager> {
         context
             .client_capabilities()
@@ -571,13 +594,13 @@ impl StataMcp {
     }
 
     #[tool(
-        description = "Export commands to a do-file. Default: .statamcp/do-files/YYYY-MM-DD_HH-MM-SS.do. Not implemented yet."
+        description = "Export this session's finished code blocks in submission order to a new Stata do-file. Failed, interrupted and skipped blocks are commented out. Defaults to .statamcp/do-files/YYYY-MM-DD_HH-MM-SS.do in the starting directory. Returns the absolute path."
     )]
-    fn export_to_dofile(
+    async fn export_to_dofile(
         &self,
-        Parameters(ExportArgs { path: _path }): Parameters<ExportArgs>,
-    ) -> Json<PathBuf> {
-        todo!("Write the command history to the supplied path or a timestamped do-file")
+        Parameters(ExportArgs { path }): Parameters<ExportArgs>,
+    ) -> Result<Json<PathBuf>, String> {
+        self.export_history(ExportFormat::DoFile, path).await
     }
 
     #[tool(
@@ -587,18 +610,7 @@ impl StataMcp {
         &self,
         Parameters(ExportArgs { path }): Parameters<ExportArgs>,
     ) -> Result<Json<PathBuf>, String> {
-        let history = self
-            .history
-            .get()
-            .cloned()
-            .ok_or("No finished Stata commands to export in this session.")?;
-        tokio::task::spawn_blocking(move || {
-            history.export_log(path.as_deref(), Path::new(".statamcp/stata-logs"))
-        })
-        .await
-        .map_err(|err| err.to_string())?
-        .map(Json)
-        .map_err(|err| err.to_string())
+        self.export_history(ExportFormat::Log, path).await
     }
 
     #[tool(description = "Save an idle worker's process state. Not implemented yet.")]

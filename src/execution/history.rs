@@ -1,5 +1,5 @@
 use super::log::SessionLog;
-use super::{Result, RunInterrupt, RunStatus};
+use super::{ExportFormat, Result, RunInterrupt, RunStatus, export::write_dofile};
 use crate::discovery::StataInstallation;
 use crate::graphics::{GraphBatch, GraphStore, store};
 use chrono::{DateTime, Local};
@@ -170,53 +170,70 @@ impl RunHistory {
 
     /// Export a new text log relative to the session's original working directory.
     pub fn export_as_log(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
-        self.export_log(Some(path.as_ref()), Path::new("."))
+        self.export(ExportFormat::Log, Some(path.as_ref()), Path::new("."))
     }
 
-    pub(crate) fn export_log(
+    /// Write the submitted commands in run order, commenting out unsuccessful blocks.
+    pub fn export_to_dofile(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        self.export(ExportFormat::DoFile, Some(path.as_ref()), Path::new("."))
+    }
+
+    pub(crate) fn export(
         &self,
+        format: ExportFormat,
         requested: Option<&Path>,
         default_dir: &Path,
     ) -> Result<PathBuf> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let mut db = Connection::open_with_flags(&self.database, flags)?;
         db.busy_timeout(BUSY_TIMEOUT)?;
-        // One SQLite snapshot keeps runs and their output chunks consistent.
+        // Both exports see the same snapshot throughout the write, including a retry.
         let tx = db.transaction()?;
-        let (workspace, started): (String, i64) = tx.query_row(
-            "SELECT workspace, created_at FROM workers WHERE session_id=?1
-             AND EXISTS (SELECT 1 FROM runs WHERE session_id=?1 AND run_id>0 AND finished_at IS NOT NULL AND status<>'Skipped')",
-            [&self.session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?.ok_or("No finished Stata commands to export in this session.")?;
-        let started = DateTime::from_timestamp_micros(started)
-            .ok_or("Invalid session start time")?
-            .with_timezone(&Local);
+        let empty = "No finished Stata commands to export in this session.";
+        let (workspace, started): (String, i64) = tx
+            .query_row(
+                "SELECT workspace, created_at FROM workers WHERE session_id=?",
+                [&self.session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(empty)?;
         let workspace = PathBuf::from(workspace);
         let requested = requested.map(|path| workspace.join(path));
+        let include_skipped = matches!(format, ExportFormat::DoFile);
         let mut commands = tx.prepare(
-            "SELECT run_id, command FROM runs
-             WHERE session_id=? AND run_id>0 AND finished_at IS NOT NULL AND status<>'Skipped' ORDER BY run_id",
+            "SELECT run_id, command, status, return_code, previous_failed_run_id FROM runs
+             WHERE session_id=? AND run_id>0 AND finished_at IS NOT NULL
+               AND (? OR status<>'Skipped') ORDER BY run_id",
         )?;
-        let mut outputs = tx.prepare(
-            "SELECT content FROM outputs WHERE session_id=? AND run_id=?
-             AND kind IN ('text','error') ORDER BY sequence",
-        )?;
-        SessionLog::export(
+        if !commands.exists(params![self.session_id, include_skipped])? {
+            return Err(empty.into());
+        }
+        format.write_new(
             requested.as_deref(),
             &workspace.join(default_dir),
-            &started,
-            &self.session_id,
-            |log| {
-                let mut runs = commands.query([&self.session_id])?;
+            |file, path| {
+                let mut runs = commands.query(params![self.session_id, include_skipped])?;
+                if matches!(format, ExportFormat::DoFile) {
+                    return write_dofile(file, runs);
+                }
+                let started = DateTime::from_timestamp_micros(started)
+                    .ok_or("Invalid session start time")?
+                    .with_timezone(&Local);
+                let mut log = SessionLog::start(file, path.to_owned(), &started, &self.session_id)?;
+                let mut outputs = tx.prepare(
+                    "SELECT content FROM outputs WHERE session_id=? AND run_id=?
+                     AND kind IN ('text','error') ORDER BY sequence",
+                )?;
                 while let Some(run) = runs.next()? {
-                    let run_id: u64 = run.get(0)?;
-                    log.write_command(run.get_ref(1)?.as_str()?)?;
+                    let run_id: u64 = run.get("run_id")?;
+                    log.write_command(run.get_ref("command")?.as_str()?)?;
                     let mut chunks = outputs.query(params![self.session_id, run_id])?;
                     while let Some(chunk) = chunks.next()? {
                         log.write_output(chunk.get_ref(0)?.as_str()?)?;
                     }
                 }
+                log.close()?;
                 Ok(())
             },
         )

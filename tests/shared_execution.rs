@@ -121,4 +121,11 @@ printf '%s\n' '{"kind":"response","message":{"version":1,"id":3,"type":"shutdown
             .0
     }
     assert_eq!(body(&saved), body(&log));
+    let dofile = history.export_to_dofile("snapshots/analysis.do").unwrap();
+    assert_eq!(dofile, root.join("snapshots/analysis.do"));
+    assert!(history.export_to_dofile(&dofile).is_err());
+    assert_eq!(
+        fs::read_to_string(dofile).unwrap(),
+        "display 42\n\n/* Error r(111)\n* The following command failed.\ndisplay missing\n*/\n"
+    );
 }

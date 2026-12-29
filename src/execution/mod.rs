@@ -1,5 +1,6 @@
 //! Numbered Stata execution with SQLite history and optional text logs.
 
+mod export;
 mod history;
 mod input;
 mod log;
@@ -19,6 +20,7 @@ use std::{
     },
 };
 
+pub(crate) use export::ExportFormat;
 pub use history::RunHistory;
 pub(crate) use history::SubmittedBatch;
 pub(crate) use input::command_transcript;

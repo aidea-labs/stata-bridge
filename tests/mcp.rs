@@ -232,10 +232,11 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
             )
             .await?;
         assert_eq!(empty.is_error, Some(true));
-        let export = client
-            .call_tool(CallToolRequestParams::new("export_as_log"))
-            .await?;
-        assert_eq!(export.is_error, Some(true));
+        for tool in ["export_as_log", "export_to_dofile"] {
+            let export = client.call_tool(CallToolRequestParams::new(tool)).await?;
+            assert_eq!(export.is_error, Some(true));
+        }
+        assert!(!home.path().join(".statamcp/do-files").exists());
         assert!(!home.path().join(".statamcp/stata-logs").exists());
         assert!(!home.path().join(".statamcp/worker.db").exists());
 
@@ -656,6 +657,16 @@ async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
         let log = fs::read_to_string(during)?;
         assert!(log.contains("scatter mpg price"));
         assert!(!log.contains("sleep 60000"));
+        let dofile = || client.call_tool(CallToolRequestParams::new("export_to_dofile"));
+        let script = fs::read_to_string(
+            timeout(Duration::from_secs(5), dofile())
+                .await??
+                .into_typed::<PathBuf>()?,
+        )?;
+        assert_eq!(
+            script,
+            "sysuse auto, clear\n\nsleep 12000\nscatter mpg price\n"
+        );
         for task in [queued.task, active.task] {
             let id = task.task_id;
             assert_eq!(
@@ -695,6 +706,16 @@ async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
         let after = fs::read_to_string(export().await?.into_typed::<PathBuf>()?)?;
         assert!(after.contains(". sleep 60000"));
         assert!(!after.contains(". clear\n"));
+        let script = fs::read_to_string(dofile().await?.into_typed::<PathBuf>()?)?;
+        assert!(
+            script.ends_with(concat!(
+                "/* Interrupted r(1)\n* The following command was interrupted.\nsleep 60000\n\n",
+                "* The following commands were skipped.\ndisplay 123456\n*/\n\n",
+                "/* Skipped\n* This command was not executed.\nclear\n*/\n\n",
+                "display _N\n"
+            )),
+            "{script}"
+        );
         client.cancel().await?;
         assert!(server.wait().await?.success());
         assert_eq!(
@@ -713,6 +734,91 @@ async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
             .query_map([], |row| row.get::<_, Option<u64>>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         assert_eq!(causes, [Some(3), None]);
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires licensed Stata"]
+async fn exported_dofile_replays_only_successful_blocks() -> Result<(), Box<dyn std::error::Error>>
+{
+    let home = tempfile::tempdir()?;
+    let root = home.path().canonicalize()?;
+    let mut server = isolated(home.path())
+        .env(
+            "STATA_APP_PATH",
+            std::env::var_os("STATA_APP_PATH")
+                .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into()),
+        )
+        .spawn()?;
+    timeout(Duration::from_secs(60), async {
+        let client = ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap())).await?;
+        let run = |blocks: &[&str]| {
+            client.call_tool(
+                CallToolRequestParams::new("run")
+                    .with_arguments(serde_json::from_value(json!({"codeblocks":blocks})).unwrap()),
+            )
+        };
+        let failed = run(&[
+            "sysuse auto, clear",
+            "reg mpg prices",
+            "scatter mpg price",
+            "display \"*/\"\nclear\n/* nested */",
+        ])
+        .await?
+        .into_typed::<serde_json::Value>()?;
+        assert_eq!(failed["runs"][1]["return_code"], 111);
+        let followup = run(&[
+            "reg mpg price",
+            "quietly {\n generate double twice=price*2\n}",
+        ])
+        .await?
+        .into_typed::<serde_json::Value>()?;
+        assert_eq!(followup["runs"][1]["status"], "Done");
+
+        let default = || client.call_tool(CallToolRequestParams::new("export_to_dofile"));
+        let (a, b) = tokio::try_join!(default(), default())?;
+        let path = a.into_typed::<PathBuf>()?;
+        let other = b.into_typed::<PathBuf>()?;
+        assert_eq!(path.parent().unwrap(), root.join(".statamcp/do-files"));
+        assert_eq!(path.extension().unwrap(), "do");
+        assert_ne!(path, other);
+        let script = fs::read_to_string(&path)?;
+        assert_eq!(fs::read_to_string(other)?, script);
+        assert_eq!(
+            script,
+            concat!(
+                "sysuse auto, clear\n\n",
+                "/* Error r(111)\n* The following command failed.\nreg mpg prices\n\n",
+                "* The following commands were skipped.\nscatter mpg price\n",
+                "display \"* /\"\nclear\n/ * nested * /\n*/\n\n",
+                "reg mpg price\n\nquietly {\n generate double twice=price*2\n}\n"
+            )
+        );
+        let custom = || {
+            client.call_tool(
+                CallToolRequestParams::new("export_to_dofile").with_arguments(
+                    serde_json::from_value(json!({"path":"analysis/复现.do"})).unwrap(),
+                ),
+            )
+        };
+        let selected = custom().await?.into_typed::<PathBuf>()?;
+        assert_eq!(selected, root.join("analysis/复现.do"));
+        assert_eq!(custom().await?.is_error, Some(true));
+        assert_eq!(fs::read_to_string(selected)?, script);
+        let replay = run(&[
+            "do \"analysis/复现.do\"",
+            "assert _N == 74 & twice == price * 2",
+        ])
+        .await?
+        .into_typed::<serde_json::Value>()?;
+        assert_eq!(replay["runs"][0]["run_id"], 7);
+        assert_eq!(replay["runs"][0]["status"], "Done");
+        assert_eq!(replay["runs"][1]["status"], "Done");
+        client.cancel().await?;
+        assert!(server.wait().await?.success());
         Ok(())
     })
     .await?
