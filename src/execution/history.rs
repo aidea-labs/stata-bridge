@@ -1,6 +1,7 @@
 use super::log::SessionLog;
 use super::{Result, RunStatus};
 use crate::discovery::StataInstallation;
+use crate::graphics::{GraphBatch, GraphStore, store};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{
@@ -12,6 +13,8 @@ use std::{
 };
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"STBR");
+// Graphs extend the v1 journal without changing any existing tables. Keep
+// user_version readable by clients that predate the optional graph archive.
 const SCHEMA_VERSION: i32 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,7 +51,7 @@ fn now() -> i64 {
 }
 
 pub(super) struct History {
-    db: Connection,
+    pub(super) store: GraphStore,
     session: String,
     startup: Option<Startup>,
     run: u64,
@@ -66,8 +69,9 @@ struct Startup {
     ready: i64,
 }
 
-impl History {
-    pub fn open(path: &Path) -> Result<Self> {
+impl GraphStore {
+    /// Open or initialize a private worker.db, upgrading existing version 1 histories.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let parent = path
             .parent()
@@ -133,6 +137,8 @@ impl History {
         let version: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match (id, version) {
             (APPLICATION_ID, SCHEMA_VERSION) => (),
+            // Early graph builds used version 2 for the same additive schema.
+            (APPLICATION_ID, 2) if tx.table_exists(None, "graphs")? => (),
             (0, 0) if !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? => {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
@@ -145,11 +151,20 @@ impl History {
                 .into());
             }
         }
+        if !tx.table_exists(None, "graphs")? {
+            tx.execute_batch(store::SCHEMA)?;
+        }
         tx.commit()?;
+        Ok(Self { db })
+    }
+}
+
+impl History {
+    pub fn open(path: &Path) -> Result<Self> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(io::Error::other)?;
         Ok(Self {
-            db,
+            store: GraphStore::open(path)?,
             session: format!("{:032x}", u128::from_be_bytes(nonce)),
             startup: None,
             run: 0,
@@ -213,6 +228,7 @@ impl History {
         let run_id = self.run.checked_add(1).ok_or("Stata run ID overflow")?;
         let submitted = now();
         let tx = self
+            .store
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(startup) = &self.startup {
@@ -256,7 +272,8 @@ impl History {
         if chunk.is_empty() {
             return Ok(());
         }
-        self.db
+        self.store
+            .db
             .prepare_cached(
                 "INSERT INTO outputs(session_id,run_id,sequence,timestamp,kind,content)
                 VALUES (?,?,?,?,?,?)",
@@ -272,7 +289,7 @@ impl History {
         if let Some(log) = &mut self.log
             && self.log_error.is_none()
         {
-            let content = self.db.query_row(
+            let content = self.store.db.query_row(
                 "SELECT content FROM outputs WHERE session_id=? AND run_id=? AND sequence=?",
                 params![self.session, self.run, self.sequence],
                 |row| row.get::<_, String>(0),
@@ -286,15 +303,62 @@ impl History {
         Ok(())
     }
 
-    pub fn finish(&mut self, rc: Option<i32>, interrupted: bool) -> Result<RunStatus> {
+    pub fn finish(
+        &mut self,
+        rc: Option<i32>,
+        interrupted: bool,
+        mut batch: GraphBatch,
+    ) -> Result<RunStatus> {
         let (status, reason) = match rc {
             Some(0) => (RunStatus::Done, None),
             Some(1) if interrupted => (RunStatus::Interrupted, None),
             Some(_) => (RunStatus::Fail, Some("StataError")),
             None => (RunStatus::Fail, Some("BridgeError")),
         };
-        self.db.execute("UPDATE runs SET status=?,failure_reason=?,return_code=?,finished_at=? WHERE session_id=? AND run_id=?",
+        // Finish compression before taking the SQLite writer lock.
+        let previews = batch
+            .graphs
+            .iter()
+            .map(store::compress_preview)
+            .collect::<Vec<_>>();
+        let tx = self
+            .store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (graph, preview) in batch.graphs.iter().zip(previews) {
+            let name = graph.name.as_deref().unwrap_or("Graph");
+            let preview = preview.unwrap_or_else(|error| {
+                batch
+                    .errors
+                    .push(format!("{name}: SVG compression failed: {error}"));
+                None
+            });
+            if let Err(error) =
+                store::insert_graph(&tx, &self.session, self.run, graph, preview.as_deref())
+            {
+                if tx.is_autocommit() {
+                    return Err(error);
+                }
+                batch.errors.push(format!("{name}: {error}"));
+            }
+        }
+        // Diagnostics are separate from Stata text, its return code and the log.
+        for (offset, message) in batch.errors.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO outputs(session_id,run_id,sequence,timestamp,kind,content)
+                 VALUES (?,?,?,?,'graph_error',?)",
+                params![
+                    self.session,
+                    self.run,
+                    self.sequence + offset as u64,
+                    now(),
+                    message
+                ],
+            )?;
+        }
+        tx.execute("UPDATE runs SET status=?,failure_reason=?,return_code=?,finished_at=? WHERE session_id=? AND run_id=?",
             params![status.database_name(),reason,rc,now(),self.session,self.run])?;
+        tx.commit()?;
         Ok(status)
     }
 
@@ -303,7 +367,7 @@ impl History {
         if self.log_error.is_some() {
             return;
         }
-        let command = self.db.query_row(
+        let command = self.store.db.query_row(
             "SELECT command FROM runs WHERE session_id=? AND run_id=?",
             params![self.session, self.run],
             |row| row.get::<_, String>(0),
@@ -316,7 +380,7 @@ impl History {
 
     pub fn close(&mut self) -> Result<()> {
         if self.run != 0 {
-            self.db.execute(
+            self.store.db.execute(
                 "UPDATE workers SET closed_at=? WHERE session_id=?",
                 params![now(), self.session],
             )?;
@@ -332,7 +396,90 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StataGraph;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn extends_v1_without_breaking_older_clients_or_losing_runs_on_graph_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute_batch(
+            "INSERT INTO runs(session_id,run_id,command,status,submitted_at)
+                          VALUES ('before',1,'display 42','Done',1);
+                          INSERT INTO outputs(session_id,run_id,sequence,timestamp,kind,content)
+                          VALUES ('before',1,0,1,'text','42')",
+        )
+        .unwrap();
+        drop(db);
+        let mut history = History::open(&path).unwrap();
+        let db = &history.store.db;
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(
+            db.query_row("SELECT content FROM outputs", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "42"
+        );
+        let gph = b"StataFileTM:00001:01000:LiveGPH:  :\n00008:00008:\n*! family: twoway\n*! command: scatter y x\n*! end\n<EndItem>\n";
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60"/></svg>"#;
+        let graph = StataGraph::from_bytes(gph.as_slice())
+            .unwrap()
+            .with_svg(svg.to_vec())
+            .unwrap();
+        history.begin("scatter y x", true, || Ok(())).unwrap();
+        history
+            .store
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_graph BEFORE INSERT ON graphs
+            BEGIN SELECT RAISE(ABORT, 'graph rejected'); END;",
+            )
+            .unwrap();
+        let batch = GraphBatch {
+            graphs: vec![graph],
+            ..Default::default()
+        };
+        assert_eq!(
+            history.finish(Some(459), false, batch).unwrap(),
+            RunStatus::Fail
+        );
+        let db = &history.store.db;
+        let (rc, reason, detail): (i32,String,String) = db.query_row(
+            "SELECT return_code,failure_reason,content FROM runs JOIN outputs USING(session_id,run_id)
+             WHERE kind='graph_error'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).unwrap();
+        assert_eq!(rc, 459);
+        assert_eq!(reason, "StataError");
+        assert!(detail.contains("graph rejected"));
+        db.execute_batch("DROP TRIGGER reject_graph").unwrap();
+        let graph = StataGraph::from_bytes(gph.as_slice())
+            .unwrap()
+            .with_svg(svg.to_vec())
+            .unwrap();
+        let id = &history.session;
+        let mut store = GraphStore::open(&path).unwrap();
+        assert!(store.list(id, None).unwrap().is_empty());
+        store.insert(id, 1, &graph).unwrap();
+        let rows = store.list(id, Some(1)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(store.get(&rows[0].graph_id).unwrap(), graph);
+        assert!(store.insert("missing", 1, &graph).is_err());
+        let raw = StataGraph::from_bytes(gph.as_slice()).unwrap();
+        let other = store.insert(id, 1, &raw).unwrap();
+        assert_eq!(store.list(id, None).unwrap()[1].sequence, 2);
+        assert!(store.get(&other).unwrap().to_svg().is_err());
+        assert!(store.delete(&other).unwrap());
+        assert!(!store.delete(&other).unwrap());
+        assert!(store.list("before", None).unwrap().is_empty());
+    }
 
     #[test]
     fn never_change_an_unrelated_database() {
@@ -378,9 +525,12 @@ mod tests {
         first.append("text", "running").unwrap();
         second.begin("display 42", true, || Ok(())).unwrap();
         second.append("text", "42\n").unwrap();
-        second.finish(Some(0), false).unwrap();
-        first.finish(Some(1), true).unwrap();
+        second
+            .finish(Some(0), false, GraphBatch::default())
+            .unwrap();
+        first.finish(Some(1), true, GraphBatch::default()).unwrap();
         let statuses = first
+            .store
             .db
             .prepare("SELECT status FROM runs WHERE run_id=1 ORDER BY status")
             .unwrap()

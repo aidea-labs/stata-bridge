@@ -99,17 +99,23 @@ pub(super) fn relay(
     task: StataTask,
     mut stream: Option<StataOutput>,
     mut on_output: impl FnMut(RunOutput<'_>) -> std::io::Result<()>,
-) -> Result<i32> {
+) -> Result<(i32, Option<std::io::Error>)> {
+    // A failed consumer must not abandon a running task. Keep draining and
+    // journaling through its terminal response before reporting the error.
+    let mut sink_error = None;
     let mut filter = via_include.then(|| Include::new(code));
     let mut emit = |text: &str| -> Result<()> {
         if !text.is_empty() {
             let sequence = history.next_sequence();
             history.append("text", text)?;
-            on_output(RunOutput {
-                run_id,
-                sequence,
-                text,
-            })?;
+            if sink_error.is_none() {
+                sink_error = on_output(RunOutput {
+                    run_id,
+                    sequence,
+                    text,
+                })
+                .err();
+            }
         }
         Ok(())
     };
@@ -132,7 +138,7 @@ pub(super) fn relay(
     if let Some(filter) = filter {
         emit(&filter.finish())?
     }
-    Ok(result.return_code)
+    Ok((result.return_code, sink_error))
 }
 
 #[cfg(test)]
