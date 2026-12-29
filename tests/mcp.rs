@@ -510,3 +510,116 @@ async fn run_returns_png_blocks_for_only_the_current_runs()
     })
     .await?
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires licensed Stata and waits for real MCP task thresholds"]
+async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
+-> Result<(), stata_bridge::execution::ExecutionError> {
+    use rmcp::model::{
+        CallToolResponse, CancelTaskParams, ClientCapabilities, ClientConfig, GetTaskParams,
+        Implementation, TaskPayload, TaskStatus,
+    };
+
+    let home = tempfile::tempdir()?;
+    let mut server = isolated(home.path())
+        .env(
+            "STATA_APP_PATH",
+            std::env::var_os("STATA_APP_PATH")
+                .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into()),
+        )
+        .spawn()?;
+    let config = ClientConfig::new(
+        ClientCapabilities::builder().enable_tasks().build(),
+        Implementation::from_build_env(),
+    );
+    timeout(Duration::from_secs(80), async {
+        let client = config
+            .serve((server.stdout.take().unwrap(), server.stdin.take().unwrap()))
+            .await?;
+        let run = |blocks: &[&str]| {
+            client.call_tool_once(
+                CallToolRequestParams::new("run")
+                    .with_arguments(serde_json::from_value(json!({"codeblocks":blocks})).unwrap()),
+            )
+        };
+        let CallToolResponse::Complete(initial) = run(&["sysuse auto, clear"]).await? else {
+            panic!("short run should return immediately");
+        };
+        let session = initial.structured_content.unwrap()["session_id"].clone();
+        let CallToolResponse::Task(created) = run(&["sleep 12000\nscatter mpg price"]).await?
+        else {
+            panic!("expected a task for a slow single block");
+        };
+        let task_id = created.task.task_id;
+        let completed = loop {
+            let task = client
+                .peer()
+                .get_task(GetTaskParams::new(&task_id))
+                .await?
+                .task;
+            if task.status().is_terminal() {
+                break task.payload;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        let TaskPayload::Completed { result } = completed else {
+            panic!("expected graph result")
+        };
+        assert_eq!(result["structuredContent"]["session_id"], session);
+        assert_eq!(result["structuredContent"]["runs"][0]["run_id"], 2);
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
+
+        let CallToolResponse::Task(active) = run(&["sleep 45000"]).await? else {
+            panic!("expected running task")
+        };
+        let CallToolResponse::Task(queued) = run(&["clear"]).await? else {
+            panic!("expected queued task")
+        };
+        for task in [queued.task, active.task] {
+            let id = task.task_id;
+            assert_eq!(
+                client
+                    .peer()
+                    .get_task(GetTaskParams::new(&id))
+                    .await?
+                    .task
+                    .status(),
+                TaskStatus::Working
+            );
+            client
+                .peer()
+                .cancel_task(CancelTaskParams::new(&id))
+                .await?;
+            loop {
+                let status = client
+                    .peer()
+                    .get_task(GetTaskParams::new(&id))
+                    .await?
+                    .task
+                    .status();
+                if status.is_terminal() {
+                    assert_eq!(status, TaskStatus::Cancelled);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let CallToolResponse::Complete(next) = run(&["display _N"]).await? else {
+            panic!("session did not resume")
+        };
+        let result = next.structured_content.unwrap();
+        assert_eq!(result["session_id"], session);
+        assert_eq!(result["runs"][0]["run_id"], 4);
+        assert_eq!(result["runs"][0]["output"].as_str().unwrap().trim(), "74");
+        client.cancel().await?;
+        assert!(server.wait().await?.success());
+        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        let status: String = db.query_row("SELECT status FROM runs WHERE run_id=3", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(status, "Interrupt");
+        Ok(())
+    })
+    .await?
+}

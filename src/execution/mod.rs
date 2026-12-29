@@ -259,19 +259,39 @@ impl RunSession {
         code: &str,
         on_output: impl FnMut(RunOutput<'_>) -> io::Result<()>,
     ) -> Result<RunReceipt> {
+        self.run_scoped(code, None, on_output)
+    }
+
+    /// A batch can be cancelled independently of the session's shutdown handle.
+    pub(crate) fn run_scoped(
+        &mut self,
+        code: &str,
+        batch: Option<&RunInterrupt>,
+        on_output: impl FnMut(RunOutput<'_>) -> io::Result<()>,
+    ) -> Result<RunReceipt> {
         self.interrupt.check_cancelled()?;
+        if let Some(batch) = batch {
+            batch.check_cancelled()?;
+        }
         let session = self.session.as_mut().ok_or("Stata run session is closed")?;
         self.history.check_log()?;
         let prepared = output::prepare(code);
         let (run_id, submitted) = {
             let mut active = self.interrupt.0.active.lock().unwrap();
+            let mut scoped = batch.map(|handle| handle.0.active.lock().unwrap());
             self.interrupt.check_cancelled()?;
             self.history.begin(code, prepared.is_ok(), || {
                 // Admission can wait for SQLite's writer lock.
                 self.interrupt.check_cancelled()?;
+                if let Some(batch) = batch {
+                    batch.check_cancelled()?;
+                }
                 Ok(prepared.and_then(|(command, source)| {
                     let (task, stream) = output::submit(session, command)?;
                     active.task = Some(task.clone());
+                    if let Some(scoped) = scoped.as_mut() {
+                        scoped.task = Some(task.clone());
+                    }
                     Ok((task, stream, source))
                 }))
             })?
@@ -288,7 +308,11 @@ impl RunSession {
                 on_output,
             )
         });
-        let interrupted = std::mem::take(&mut *self.interrupt.0.active.lock().unwrap()).interrupted;
+        let mut interrupted =
+            std::mem::take(&mut *self.interrupt.0.active.lock().unwrap()).interrupted;
+        if let Some(batch) = batch {
+            interrupted |= std::mem::take(&mut *batch.0.active.lock().unwrap()).interrupted;
+        }
         let finish = || -> Result<RunReceipt> {
             let (return_code, sink_error) = match outcome {
                 Ok(completed) => completed,

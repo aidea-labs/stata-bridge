@@ -3,6 +3,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use crate::{
@@ -18,13 +19,17 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use directories::BaseDirs;
 use rmcp::{
-    Json, ServerHandler, ServiceExt,
+    ErrorData, Json, RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
     model::{
-        CallToolResult, ContentBlock, Icon, Implementation, JsonObject, ServerCapabilities,
-        ServerConfig,
+        CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock, CreateTaskResult,
+        GetTaskParams, GetTaskResult, Icon, Implementation, JsonObject, ServerCapabilities,
+        ServerConfig, UpdateTaskParams,
     },
-    schemars, tool, tool_handler, tool_router,
+    schemars,
+    service::RequestContext,
+    task_manager::{TaskExit, TaskManager, TaskOptions},
+    tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
@@ -34,6 +39,13 @@ struct StataMcp {
     installation: StataInstallation,
     session: Arc<Mutex<Option<RunSession>>>,
     interrupt: RunInterrupt,
+    tasks: TaskManager,
+}
+
+const HELP_WAIT: Duration = Duration::from_secs(10);
+
+fn run_wait(blocks: usize) -> Duration {
+    Duration::from_secs((blocks as u64).saturating_mul(10).min(60))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -222,11 +234,14 @@ fn png_preview(
     Ok(ContentBlock::image(STANDARD.encode(bytes), "image/png"))
 }
 
-fn run_batch(session: &mut RunSession, codeblocks: Vec<String>) -> RunResult {
+fn run_batch(session: &mut RunSession, codeblocks: Vec<String>, batch: &RunInterrupt) -> RunResult {
     let mut runs = Vec::with_capacity(codeblocks.len());
     let mut failed = false;
     let mut output_budget = MAX_RUN_OUTPUT_BYTES;
     for command in codeblocks {
+        if batch.is_cancelled() {
+            break;
+        }
         if failed {
             runs.push(RunRecord {
                 run_id: None,
@@ -244,7 +259,7 @@ fn run_batch(session: &mut RunSession, codeblocks: Vec<String>) -> RunResult {
 
         let mut output = String::new();
         let mut output_truncated = false;
-        let outcome = session.run(&command, |chunk| {
+        let outcome = session.run_scoped(&command, Some(batch), |chunk| {
             let len = chunk
                 .text
                 .floor_char_boundary(chunk.text.len().min(output_budget));
@@ -295,6 +310,46 @@ fn run_batch(session: &mut RunSession, codeblocks: Vec<String>) -> RunResult {
     }
 }
 
+async fn wait_or_defer(
+    tasks: Option<&TaskManager>,
+    wait: Duration,
+    batch: Option<RunInterrupt>,
+    work: impl Future<Output = Result<CallToolResult, String>> + Send + 'static,
+) -> CallToolResponse {
+    let mut work = Box::pin(async move {
+        work.await
+            .unwrap_or_else(|message| CallToolResult::error(vec![ContentBlock::text(message)]))
+    });
+    let Some(tasks) = tasks else {
+        return work.await.into();
+    };
+    // Timeout only the wait. Move the same in-flight future into the task.
+    if let Ok(result) = tokio::time::timeout(wait, work.as_mut()).await {
+        return result.into();
+    }
+    // TODO: Push completion via notifications/tasks once rmcp supports task IDs
+    // in subscriptions/listen. Keep tasks/get for clients that poll.
+    // rmcp's default five-minute TTL would expire long Stata computations.
+    // These tasks live until this stdio session disconnects.
+    let task = tasks.spawn(TaskOptions::new().with_ttl_ms(None), move |task| {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                result = &mut work => Ok(result),
+                _ = task.cancelled() => {
+                    if let Some(batch) = batch {
+                        // The break handshake may block. Only the owning batch can be stopped.
+                        tokio::task::spawn_blocking(move || batch.cancel()).await
+                            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+                    }
+                    Err(TaskExit::Cancelled)
+                }
+            }
+        })
+    });
+    CreateTaskResult::new(task).into()
+}
+
 // Internal functions, not MCP tools.
 impl StataMcp {
     fn new() -> io::Result<Self> {
@@ -302,6 +357,7 @@ impl StataMcp {
             installation: Self::select_stata()?,
             session: Arc::default(),
             interrupt: RunInterrupt::default(),
+            tasks: TaskManager::new(),
         })
     }
 
@@ -385,11 +441,19 @@ impl StataMcp {
 
     fn finish_worker(&self) -> Result<(), ExecutionError> {
         self.interrupt.cancel();
+        self.tasks.shutdown();
         let session = self.session.lock().map_err(|_| StataError::Closed)?.take();
         if let Some(mut session) = session {
             session.shutdown()?;
         }
         Ok(())
+    }
+
+    fn task_manager(&self, context: &RequestContext<RoleServer>) -> Option<&TaskManager> {
+        context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks())
+            .then_some(&self.tasks)
     }
 
     async fn with_session<T: Send + 'static>(
@@ -424,14 +488,26 @@ impl StataMcp {
     async fn run(
         &self,
         Parameters(RunArgs { codeblocks }): Parameters<RunArgs>,
-    ) -> Result<CallToolResult, String> {
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, String> {
         if codeblocks.is_empty() || codeblocks.iter().any(|block| block.trim().is_empty()) {
             return Err("Provide at least one code block, and leave no block empty.".into());
         }
-        self.with_session(move |session| {
-            run_batch(session, codeblocks).into_tool_result(session.graphs())
-        })
-        .await
+        let wait = run_wait(codeblocks.len());
+        let mcp = self.clone();
+        let batch = RunInterrupt::default();
+        Ok(wait_or_defer(
+            self.task_manager(&context),
+            wait,
+            Some(batch.clone()),
+            async move {
+                mcp.with_session(move |session| {
+                    run_batch(session, codeblocks, &batch).into_tool_result(session.graphs())
+                })
+                .await
+            },
+        )
+        .await)
     }
 
     #[tool(description = "Return observation and variable counts for the current Stata dataset.")]
@@ -447,14 +523,19 @@ impl StataMcp {
     async fn help(
         &self,
         Parameters(HelpArgs { command }): Parameters<HelpArgs>,
-    ) -> Result<String, String> {
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
         let installation = self.installation.clone();
-        tokio::task::spawn_blocking(move || {
-            HelpCatalog::from_installation(&installation).lookup(&command)
+        wait_or_defer(self.task_manager(&context), HELP_WAIT, None, async move {
+            let text = tokio::task::spawn_blocking(move || {
+                HelpCatalog::from_installation(&installation).lookup(&command)
+            })
+            .await
+            .map_err(|err| err.to_string())?
+            .map_err(|err| err.to_string())?;
+            Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
         })
         .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| err.to_string())
     }
 
     #[tool(
@@ -500,6 +581,31 @@ impl StataMcp {
 
 #[tool_handler]
 impl ServerHandler for StataMcp {
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks.cancel_task(&request.task_id)
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
     fn get_info(&self) -> ServerConfig {
         let logo = STANDARD.encode(include_bytes!("../assets/logo.svg"));
         let icons = vec![
@@ -512,9 +618,14 @@ impl ServerHandler for StataMcp {
             .with_website_url("https://aidea-labs.com/open/projects/mcp-for-stata")
             .with_icons(icons);
 
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(server_info)
-            .with_instructions("This is Stata-MCP Server.")
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
+        .with_server_info(server_info)
+        .with_instructions("This is Stata-MCP Server.")
     }
 }
 
@@ -528,4 +639,49 @@ pub async fn run_stdio() -> Result<(), ExecutionError> {
     mcp.finish_worker()?;
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::TaskPayload;
+    use tokio::time::{Instant, sleep};
+
+    #[tokio::test(start_paused = true)]
+    async fn only_slow_calls_with_task_support_are_deferred() {
+        let tasks = TaskManager::new();
+        let slow_lookup = || async {
+            sleep(Duration::from_secs(11)).await;
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                "help result",
+            )]))
+        };
+        let start = Instant::now();
+        let response = wait_or_defer(Some(&tasks), HELP_WAIT, None, slow_lookup()).await;
+        let CallToolResponse::Task(created) = response else {
+            panic!("expected a task")
+        };
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        let id = created.task.task_id;
+        assert!(matches!(
+            tasks.get_task(&id).unwrap().payload,
+            TaskPayload::Working
+        ));
+        sleep(Duration::from_secs(2)).await;
+        let TaskPayload::Completed { result } = tasks.get_task(&id).unwrap().payload else {
+            panic!("the original lookup should have finished")
+        };
+        assert_eq!(result["content"][0]["text"], "help result");
+
+        let legacy = wait_or_defer(None, HELP_WAIT, None, slow_lookup()).await;
+        assert!(matches!(legacy, CallToolResponse::Complete(_)));
+        let two = wait_or_defer(Some(&tasks), run_wait(2), None, slow_lookup()).await;
+        assert!(matches!(two, CallToolResponse::Complete(_)));
+        assert_eq!(run_wait(1), Duration::from_secs(10));
+        assert_eq!(run_wait(2), Duration::from_secs(20));
+        assert_eq!(run_wait(5), Duration::from_secs(50));
+        assert_eq!(run_wait(6), Duration::from_secs(60));
+        assert_eq!(run_wait(7), Duration::from_secs(60));
+        assert_eq!(run_wait(usize::MAX), Duration::from_secs(60));
+    }
 }
