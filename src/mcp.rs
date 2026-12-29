@@ -2,7 +2,7 @@ use std::{
     env, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -12,7 +12,7 @@ use crate::{
     discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
     execution::{
         ExecutionError, RunFailure, RunHistory, RunInterrupt, RunOptions, RunSession, RunStatus,
-        command_transcript,
+        SubmittedBatch, command_transcript,
     },
     help::HelpCatalog,
 };
@@ -33,11 +33,13 @@ use rmcp::{
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 
 #[derive(Clone)]
 struct StataMcp {
     installation: StataInstallation,
     session: Arc<Mutex<Option<RunSession>>>,
+    admission: Arc<Mutex<()>>,
     history: Arc<OnceLock<RunHistory>>,
     interrupt: RunInterrupt,
     tasks: TaskManager,
@@ -79,8 +81,9 @@ struct SnapshotArgs {
 #[derive(Serialize, schemars::JsonSchema)]
 enum BlockStatus {
     Done,
-    /// The block failed or was skipped after an earlier failure in this batch.
     Fail,
+    /// Submitted but never executed.
+    Skipped,
     Interrupt,
 }
 
@@ -108,8 +111,8 @@ struct RunGraph {
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct RunRecord {
-    /// SQLite run ID. Absent when the block was never admitted.
-    run_id: Option<u64>,
+    /// Assigned to every submitted block, including skipped commands.
+    run_id: u64,
     command: String,
     status: BlockStatus,
     return_code: Option<i32>,
@@ -179,9 +182,12 @@ impl RunResult {
         let mut content = Vec::new();
         let mut remaining = MAX_IMAGE_DATA_BYTES;
         for run in &mut self.runs {
-            // Skipped commands remain in structuredContent only.
+            // Only attempted commands belong in the Stata transcript.
+            if matches!(run.status, BlockStatus::Skipped) {
+                continue;
+            }
             content.push(ContentBlock::text(run.transcript()));
-            let Some(id) = run.run_id else { break };
+            let id = run.run_id;
             match store.capture_errors(&self.session_id, id) {
                 Ok(errors) => run.graph_errors = errors,
                 Err(error) => run.graph_errors.push(error.to_string()),
@@ -210,9 +216,6 @@ impl RunResult {
                 }
                 run.graphs.push(graph);
             }
-            if !matches!(run.status, BlockStatus::Done) {
-                break;
-            }
         }
         let mut result = CallToolResult::success(content);
         result.structured_content = Some(serde_json::to_value(self)?);
@@ -235,19 +238,24 @@ fn png_preview(
     Ok(ContentBlock::image(STANDARD.encode(bytes), "image/png"))
 }
 
-fn run_batch(session: &mut RunSession, codeblocks: Vec<String>, batch: &RunInterrupt) -> RunResult {
+fn run_batch(
+    session: &mut RunSession,
+    codeblocks: Vec<String>,
+    mut submitted: SubmittedBatch,
+) -> Result<RunResult, ExecutionError> {
     let mut runs = Vec::with_capacity(codeblocks.len());
     let mut failed = false;
     let mut output_budget = MAX_RUN_OUTPUT_BYTES;
-    for command in codeblocks {
-        if batch.is_cancelled() {
+    for (run_id, command) in (submitted.first..).zip(codeblocks) {
+        if !failed && submitted.interrupt.is_cancelled() {
+            submitted.skip_pending("Cancelled")?;
             break;
         }
         if failed {
             runs.push(RunRecord {
-                run_id: None,
+                run_id,
                 command,
-                status: BlockStatus::Fail,
+                status: BlockStatus::Skipped,
                 return_code: None,
                 output: String::new(),
                 output_truncated: false,
@@ -260,7 +268,7 @@ fn run_batch(session: &mut RunSession, codeblocks: Vec<String>, batch: &RunInter
 
         let mut output = String::new();
         let mut output_truncated = false;
-        let outcome = session.run_scoped(&command, Some(batch), |chunk| {
+        let outcome = session.run_scoped(&command, Some((run_id, &submitted)), |chunk| {
             let len = chunk
                 .text
                 .floor_char_boundary(chunk.text.len().min(output_budget));
@@ -272,25 +280,24 @@ fn run_batch(session: &mut RunSession, codeblocks: Vec<String>, batch: &RunInter
             }
             Ok(())
         });
-        let (run_id, status, return_code, error) = match outcome {
+        let (status, return_code, error) = match outcome {
             Ok(receipt) => {
                 failed = receipt.status != RunStatus::Done;
-                (
-                    Some(receipt.run_id),
-                    receipt.status.into(),
-                    Some(receipt.return_code),
-                    None,
-                )
+                (receipt.status.into(), Some(receipt.return_code), None)
             }
             Err(err) => {
                 failed = true;
-                (
-                    err.downcast_ref::<RunFailure>()
-                        .map(|failure| failure.run_id),
-                    BlockStatus::Fail,
-                    None,
-                    Some(err.to_string()),
-                )
+                if err.is::<RunFailure>() {
+                    (BlockStatus::Fail, None, Some(err.to_string()))
+                } else {
+                    let reason = if submitted.interrupt.is_cancelled() {
+                        "Cancelled"
+                    } else {
+                        "NotStarted"
+                    };
+                    submitted.skip_pending(reason)?;
+                    (BlockStatus::Skipped, None, Some(err.to_string()))
+                }
             }
         };
         runs.push(RunRecord {
@@ -305,10 +312,11 @@ fn run_batch(session: &mut RunSession, codeblocks: Vec<String>, batch: &RunInter
             error,
         });
     }
-    RunResult {
+    submitted.complete();
+    Ok(RunResult {
         session_id: session.session_id().to_owned(),
         runs,
-    }
+    })
 }
 
 async fn wait_or_defer(
@@ -340,7 +348,11 @@ async fn wait_or_defer(
                 _ = task.cancelled() => {
                     if let Some(batch) = batch {
                         // The break handshake may block. Only the owning batch can be stopped.
-                        tokio::task::spawn_blocking(move || batch.cancel()).await
+                        tokio::task::spawn_blocking(move || {
+                            batch.cancel();
+                            // Dropping a queued reservation may need SQLite's writer lock.
+                            drop(work);
+                        }).await
                             .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
                     }
                     Err(TaskExit::Cancelled)
@@ -357,6 +369,7 @@ impl StataMcp {
         Ok(Self {
             installation: Self::select_stata()?,
             session: Arc::default(),
+            admission: Arc::default(),
             history: Arc::default(),
             interrupt: RunInterrupt::default(),
             tasks: TaskManager::new(),
@@ -443,10 +456,10 @@ impl StataMcp {
         Ok(session)
     }
 
-    fn finish_worker(&self) -> Result<(), ExecutionError> {
+    async fn finish_worker(&self) -> Result<(), ExecutionError> {
         self.interrupt.cancel();
         self.tasks.shutdown();
-        let session = self.session.lock().map_err(|_| StataError::Closed)?.take();
+        let session = self.session.lock().await.take();
         if let Some(mut session) = session {
             session.shutdown()?;
         }
@@ -465,9 +478,9 @@ impl StataMcp {
         action: impl FnOnce(&mut RunSession) -> Result<T, ExecutionError> + Send + 'static,
     ) -> Result<T, String> {
         let mcp = self.clone();
-        // Keep blocking Stata calls off the MCP event loop. Only one caller can initialize.
+        // Acquire the FIFO lock before dispatching blocking work to preserve submission order.
+        let mut slot = self.session.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
-            let mut slot = mcp.session.lock().map_err(|_| StataError::Closed)?;
             if mcp.interrupt.is_cancelled() {
                 return Err(StataError::Closed.into());
             }
@@ -486,7 +499,7 @@ impl StataMcp {
 #[tool_router]
 impl StataMcp {
     #[tool(
-        description = "Run Stata code blocks in order in a persistent session. Return run IDs, text output and PNG previews of graphs created or edited by each block. Stop at the first failure.",
+        description = "Run Stata code blocks in order in a persistent session. Return run IDs, text output and PNG previews of graphs created or edited by each block. Every submitted block gets a run ID. Stop at the first failure and mark the remaining blocks Skipped.",
         output_schema = rmcp::handler::server::tool::schema_for_output::<RunResult>()
     )]
     async fn run(
@@ -505,8 +518,23 @@ impl StataMcp {
             wait,
             Some(batch.clone()),
             async move {
+                // Serialize admission only. Later calls can reserve IDs while Stata is busy.
+                let admission = mcp.admission.lock().await;
+                let history = match mcp.history.get() {
+                    Some(history) => history.clone(),
+                    None => mcp.with_session(|session| Ok(session.history())).await?,
+                };
+                let (submitted, codeblocks) = tokio::task::spawn_blocking(move || {
+                    history
+                        .submit(&codeblocks, batch)
+                        .map(|submitted| (submitted, codeblocks))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                drop(admission);
                 mcp.with_session(move |session| {
-                    run_batch(session, codeblocks, &batch).into_tool_result(session.graphs())
+                    run_batch(session, codeblocks, submitted)?.into_tool_result(session.graphs())
                 })
                 .await
             },
@@ -651,7 +679,7 @@ pub async fn run_stdio() -> Result<(), ExecutionError> {
     let mcp = StataMcp::new()?;
     let server = mcp.clone().serve(stdio()).await?;
     let result = server.waiting().await;
-    mcp.finish_worker()?;
+    mcp.finish_worker().await?;
     result?;
     Ok(())
 }

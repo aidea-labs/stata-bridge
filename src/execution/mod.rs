@@ -20,6 +20,7 @@ use std::{
 };
 
 pub use history::RunHistory;
+pub(crate) use history::SubmittedBatch;
 pub(crate) use input::command_transcript;
 pub use input::{collect_block, read_codeblock};
 
@@ -272,9 +273,11 @@ impl RunSession {
     pub(crate) fn run_scoped(
         &mut self,
         code: &str,
-        batch: Option<&RunInterrupt>,
+        reservation: Option<(u64, &SubmittedBatch)>,
         on_output: impl FnMut(RunOutput<'_>) -> io::Result<()>,
     ) -> Result<RunReceipt> {
+        let submitted_batch = reservation.map(|(_, batch)| batch);
+        let batch = submitted_batch.map(|batch| &batch.interrupt);
         self.interrupt.check_cancelled()?;
         if let Some(batch) = batch {
             batch.check_cancelled()?;
@@ -286,21 +289,33 @@ impl RunSession {
             let mut active = self.interrupt.0.active.lock().unwrap();
             let mut scoped = batch.map(|handle| handle.0.active.lock().unwrap());
             self.interrupt.check_cancelled()?;
-            self.history.begin(code, prepared.is_ok(), || {
-                // Admission can wait for SQLite's writer lock.
-                self.interrupt.check_cancelled()?;
-                if let Some(batch) = batch {
-                    batch.check_cancelled()?;
-                }
-                Ok(prepared.and_then(|(command, source)| {
-                    let (task, stream) = output::submit(session, command)?;
-                    active.task = Some(task.clone());
-                    if let Some(scoped) = scoped.as_mut() {
-                        scoped.task = Some(task.clone());
+            self.history.begin(
+                code,
+                prepared.is_ok(),
+                reservation.map(|(id, _)| id),
+                || {
+                    // Admission can wait for SQLite's writer lock.
+                    self.interrupt.check_cancelled()?;
+                    if let Some(batch) = batch {
+                        batch.check_cancelled()?;
                     }
-                    Ok((task, stream, source))
-                }))
-            })?
+                    let submitted = prepared.and_then(|(command, source)| {
+                        let (task, stream) = output::submit(session, command)?;
+                        active.task = Some(task.clone());
+                        if let Some(scoped) = scoped.as_mut() {
+                            scoped.task = Some(task.clone());
+                        }
+                        Ok((task, stream, source))
+                    });
+                    // Roll back Pending -> Running if dispatch itself failed.
+                    // Direct CLI calls retain their original preparation errors.
+                    if reservation.is_some() {
+                        submitted.map(Ok)
+                    } else {
+                        Ok(submitted)
+                    }
+                },
+            )?
         };
         self.history.mirror_command();
         let outcome = submitted.and_then(|(task, stream, source)| {
@@ -324,15 +339,16 @@ impl RunSession {
                 Ok(completed) => completed,
                 Err(error) => {
                     let recorded = self.history.append("error", &error.to_string());
-                    self.history.finish(None, interrupted, Default::default())?;
+                    self.history
+                        .finish(None, interrupted, Default::default(), submitted_batch)?;
                     recorded?;
                     return Err(error);
                 }
             };
             let graphs = session.capture_recent_graphs();
-            let status = self
-                .history
-                .finish(Some(return_code), interrupted, graphs)?;
+            let status =
+                self.history
+                    .finish(Some(return_code), interrupted, graphs, submitted_batch)?;
             if let Some(error) = sink_error {
                 return Err(error.into());
             }

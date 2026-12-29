@@ -314,7 +314,7 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        let failure = run(&["display no_such_var", "display 123456"]).await?;
+        let failure = run(&["display no_such_var", "display 123456", "clear"]).await?;
         assert_eq!(failure.content.len(), 1);
         let text = &failure.content[0].as_text().unwrap().text;
         assert!(text.starts_with(". display no_such_var\n"));
@@ -325,21 +325,26 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(failed["runs"][0]["run_id"], 3);
         assert_eq!(failed["runs"][0]["return_code"], 111);
         assert_eq!(failed["runs"][0]["status"], "Fail");
-        assert_eq!(failed["runs"][1]["status"], "Fail");
-        assert!(failed["runs"][1]["run_id"].is_null());
+        for (index, id) in [(1, 4), (2, 5)] {
+            let skipped = &failed["runs"][index];
+            assert_eq!(skipped["status"], "Skipped");
+            assert_eq!(skipped["run_id"], id);
+            assert!(skipped["return_code"].is_null());
+            assert_eq!(skipped["output"], "");
+        }
+        assert_eq!(failed["runs"][2]["command"], "clear");
         assert!(
             failed["runs"][1]["error"]
                 .as_str()
                 .unwrap()
                 .contains("Skipped")
         );
-        assert_eq!(failed["runs"][1]["output"], "");
 
         let last = run(&["display _N + 1"])
             .await?
             .into_typed::<serde_json::Value>()?;
         assert_eq!(last["session_id"], session);
-        assert_eq!(last["runs"][0]["run_id"], 4);
+        assert_eq!(last["runs"][0]["run_id"], 6);
         assert_eq!(last["runs"][0]["output"].as_str().unwrap().trim(), "75");
 
         let large_reply = run(&[r#"quietly {
@@ -354,7 +359,7 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         assert!(transcript.contains("[Output truncated."));
         let large = large_reply.into_typed::<serde_json::Value>()?;
         let preview = large["runs"][0]["output"].as_str().unwrap();
-        assert_eq!(large["runs"][0]["run_id"], 5);
+        assert_eq!(large["runs"][0]["run_id"], 7);
         assert_eq!(large["runs"][0]["status"], "Done");
         assert_eq!(large["runs"][0]["output_truncated"], true);
         assert!(!preview.is_empty() && preview.len() <= 64 * 1024);
@@ -414,8 +419,10 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
                 (1, "Done".into()),
                 (2, "Done".into()),
                 (3, "Fail".into()),
-                (4, "Done".into()),
-                (5, "Done".into()),
+                (4, "Skipped".into()),
+                (5, "Skipped".into()),
+                (6, "Done".into()),
+                (7, "Done".into()),
             ]
         );
         assert!(db.query_row(
@@ -423,11 +430,21 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
             [session],
             |row| row.get::<_, bool>(0)
         )?);
+        let skipped: i64 = db.query_row(
+            "SELECT count(*) FROM runs r WHERE session_id=? AND run_id IN (4,5)
+             AND previous_failed_run_id=3 AND started_at IS NULL AND finished_at IS NOT NULL
+             AND return_code IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM outputs o WHERE o.session_id=r.session_id AND o.run_id=r.run_id
+             )",
+            [session],
+            |row| row.get(0),
+        )?;
+        assert_eq!(skipped, 2);
         // Stata can wrap a line between the two characters of 预览.
         // Compare the complete journal stream, including its continuation prompts.
         let stored: String = db.query_row(
             "SELECT group_concat(content,'') FROM
-             (SELECT content FROM outputs WHERE session_id=? AND run_id=5 ORDER BY sequence)",
+             (SELECT content FROM outputs WHERE session_id=? AND run_id=7 ORDER BY sequence)",
             [session],
             |row| row.get(0),
         )?;
@@ -477,7 +494,8 @@ async fn run_returns_png_blocks_for_only_the_current_runs()
         let records = result["runs"].as_array().unwrap();
         assert_eq!(records[2]["output"].as_str().unwrap().trim(), "74");
         assert_eq!(records[3]["return_code"], 459);
-        assert!(records[4]["run_id"].is_null());
+        assert_eq!(records[4]["run_id"], 6);
+        assert_eq!(records[4]["status"], "Skipped");
         for index in [0, 2, 4] {
             assert!(records[index].get("graphs").is_none());
         }
@@ -538,7 +556,7 @@ async fn run_returns_png_blocks_for_only_the_current_runs()
         let plain = run(&["display _N + 1"]).await?;
         assert_eq!(plain.content.len(), 1);
         let next = plain.into_typed::<serde_json::Value>()?;
-        assert_eq!(next["runs"][0]["run_id"], 6);
+        assert_eq!(next["runs"][0]["run_id"], 7);
         assert!(next["runs"][0].get("graphs").is_none());
         assert_eq!(next["runs"][0]["output"].as_str().unwrap().trim(), "75");
         assert!(!fs::read_dir(home.path())?.flatten().any(|file| matches!(
@@ -611,19 +629,33 @@ async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
         assert_eq!(result["structuredContent"]["runs"][0]["run_id"], 2);
         assert_eq!(result["content"][1]["mimeType"], "image/png");
 
-        let CallToolResponse::Task(active) = run(&["sleep 45000"]).await? else {
+        let CallToolResponse::Task(active) = run(&["sleep 60000", "display 123456"]).await? else {
             panic!("expected running task")
         };
         let CallToolResponse::Task(queued) = run(&["clear"]).await? else {
             panic!("expected queued task")
         };
+        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        let states = || -> rusqlite::Result<Vec<(u64, String, String)>> {
+            db.prepare("SELECT run_id, command, status FROM runs WHERE run_id>=3 ORDER BY run_id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        };
+        assert_eq!(
+            states()?,
+            [
+                (3, "sleep 60000".into(), "Running".into()),
+                (4, "display 123456".into(), "Pending".into()),
+                (5, "clear".into(), "Pending".into()),
+            ]
+        );
         let export = || client.call_tool(CallToolRequestParams::new("export_as_log"));
         let during = timeout(Duration::from_secs(5), export())
             .await??
             .into_typed::<PathBuf>()?;
         let log = fs::read_to_string(during)?;
         assert!(log.contains("scatter mpg price"));
-        assert!(!log.contains("sleep 45000"));
+        assert!(!log.contains("sleep 60000"));
         for task in [queued.task, active.task] {
             let id = task.task_id;
             assert_eq!(
@@ -658,18 +690,29 @@ async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
         };
         let result = next.structured_content.unwrap();
         assert_eq!(result["session_id"], session);
-        assert_eq!(result["runs"][0]["run_id"], 4);
+        assert_eq!(result["runs"][0]["run_id"], 6);
         assert_eq!(result["runs"][0]["output"].as_str().unwrap().trim(), "74");
         let after = fs::read_to_string(export().await?.into_typed::<PathBuf>()?)?;
-        assert!(after.contains(". sleep 45000"));
+        assert!(after.contains(". sleep 60000"));
         assert!(!after.contains(". clear\n"));
         client.cancel().await?;
         assert!(server.wait().await?.success());
-        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
-        let status: String = db.query_row("SELECT status FROM runs WHERE run_id=3", [], |row| {
-            row.get(0)
-        })?;
-        assert_eq!(status, "Interrupt");
+        assert_eq!(
+            states()?,
+            [
+                (3, "sleep 60000".into(), "Interrupt".into()),
+                (4, "display 123456".into(), "Skipped".into()),
+                (5, "clear".into(), "Skipped".into()),
+                (6, "display _N".into(), "Done".into()),
+            ]
+        );
+        let causes = db
+            .prepare(
+                "SELECT previous_failed_run_id FROM runs WHERE status='Skipped' ORDER BY run_id",
+            )?
+            .query_map([], |row| row.get::<_, Option<u64>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(causes, [Some(3), None]);
         Ok(())
     })
     .await?
