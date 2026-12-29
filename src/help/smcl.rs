@@ -1,11 +1,11 @@
 //! Plain-text rendering for help pages, including the common SMCL paragraph,
 //! column, option-table, and inline directives.
-use super::catalog::Catalog;
+use super::catalog::HelpCatalog;
 use unicode_width::UnicodeWidthStr;
 
 const WIDTH: usize = 79;
 
-pub(super) fn render(source: &str, catalog: &Catalog) -> String {
+pub(super) fn render(source: &str, catalog: &HelpCatalog) -> String {
     let mut renderer = Renderer {
         catalog,
         text: String::new(),
@@ -149,7 +149,7 @@ impl Paragraph {
 }
 
 struct Renderer<'a> {
-    catalog: &'a Catalog,
+    catalog: &'a HelpCatalog,
     text: String,
     paragraph: Option<Paragraph>,
     option_column: usize,
@@ -333,7 +333,7 @@ fn is_block(tag: &str) -> bool {
     )
 }
 
-fn inline(source: &str, catalog: &Catalog, depth: usize) -> String {
+fn inline(source: &str, catalog: &HelpCatalog, depth: usize) -> String {
     if depth > 32 {
         return String::new();
     }
@@ -345,7 +345,7 @@ fn inline(source: &str, catalog: &Catalog, depth: usize) -> String {
         .collect()
 }
 
-fn inline_directive(d: &Directive<'_>, catalog: &Catalog, depth: usize) -> String {
+fn inline_directive(d: &Directive<'_>, catalog: &HelpCatalog, depth: usize) -> String {
     let content = || inline(d.value.unwrap_or_default(), catalog, depth + 1);
     match d.tag {
         "smcl" | "..." | "*" | "marker" | "viewerjumpto" | "vieweralsosee" | "viewerdialog"
@@ -430,7 +430,7 @@ fn help_label(args: &str) -> &str {
     })
 }
 
-fn render_option(d: &Directive<'_>, catalog: &Catalog, depth: usize) -> String {
+fn render_option(d: &Directive<'_>, catalog: &HelpCatalog, depth: usize) -> String {
     let raw = match d.value {
         Some(value) if d.args.is_empty() => value.to_owned(),
         Some(value) => format!("{}{value}", d.args),

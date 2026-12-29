@@ -34,3 +34,7 @@ pub use session::{StataOutput, StataSession, StataSessionConfig, StataTask};
 pub use worker::StataWorkerConfig;
 
 pub mod config;
+
+pub mod help;
+
+pub mod execution;

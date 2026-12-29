@@ -1,6 +1,3 @@
-mod catalog;
-mod smcl;
-
 use clap::{Args, CommandFactory};
 use regex::Regex;
 use std::{
@@ -10,7 +7,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-use self::catalog::{Catalog, topic_key};
+use stata_bridge::help;
 
 #[derive(Args)]
 pub(super) struct HelpArgs {
@@ -41,21 +38,8 @@ fn lookup(args: HelpArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let topic = args.topic.join(" ");
-    let key =
-        topic_key(&topic).ok_or("Expected a Stata command or help topic, not a file path.")?;
     let pattern = args.grep.as_deref().map(Regex::new).transpose()?;
-    let catalog = Catalog::discover()?;
-    let Some(source) = catalog.document(&key)? else {
-        let suggestions = catalog.suggestions(&key);
-        let error = format!("Stata help for {topic:?} not found.");
-        return if suggestions.is_empty() {
-            Err(error.into())
-        } else {
-            Err(format!("{error}\nDid you mean: {}?", suggestions.join(", ")).into())
-        };
-    };
-
-    let rendered = smcl::render(&source, &catalog);
+    let rendered = help::lookup(&topic)?;
     let output = if let Some(pattern) = pattern {
         let matches: String = rendered
             .split_inclusive('\n')

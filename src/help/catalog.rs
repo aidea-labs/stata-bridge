@@ -1,8 +1,8 @@
-use directories::BaseDirs;
-use stata_bridge::{
+use crate::{
     config::StataBridgeConfig,
     discovery::{DiscoveryTrait, StataDiscovery},
 };
+use directories::BaseDirs;
 use std::{
     collections::HashSet,
     env, fs,
@@ -34,12 +34,21 @@ fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-pub(super) struct Catalog {
+/// A read-only index of the directories containing Stata help files.
+pub struct HelpCatalog {
     directories: Vec<PathBuf>,
 }
 
-impl Catalog {
-    pub(super) fn discover() -> io::Result<Self> {
+impl HelpCatalog {
+    /// Build a catalog using explicitly ordered ado directories.
+    pub fn from_ado_paths(directories: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            directories: directories.into_iter().collect(),
+        }
+    }
+
+    /// Load the local help search paths from the configured Stata installation.
+    pub fn discover() -> io::Result<Self> {
         let root = installation_root()?;
         let home = BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
         let user_ado = home.map(|home| {

@@ -1,24 +1,20 @@
-mod history;
 mod input;
-mod log;
-mod output;
 
 use clap::{Args, ValueEnum};
-use history::History;
 use rustyline::DefaultEditor;
 use stata_bridge::{
-    StataSession, StataTask, StataWorkerConfig,
+    StataWorkerConfig,
     config::StataBridgeConfig,
     discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
+    execution::{ExecutionError, RunLog, RunOptions, RunSession, do_command, read_codeblock},
 };
 use std::{
     env,
-    io::{self, IsTerminal},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, ExecutionError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Transport {
@@ -70,32 +66,15 @@ fn installation() -> Result<StataInstallation> {
         .ok_or_else(|| "Stata not found. Set STATA_APP_PATH or use stata-cli discovery use.".into())
 }
 
-fn do_command(path: &Path) -> Result<String> {
-    // Stata expands macros inside quoted strings. Only pass literal paths here.
-    let literal = path
-        .to_str()
-        .filter(|value| {
-            !value.is_empty()
-                && !value.contains(['"', '`', '$', '\\'])
-                && !value.chars().any(char::is_control)
-        })
-        .ok_or_else(|| {
-            format!(
-                "Cannot pass do-file path literally to Stata: {}",
-                path.display()
-            )
-        })?;
-    Ok(format!("do \"{literal}\""))
-}
-
-#[derive(Default)]
-struct Active {
-    task: Option<StataTask>,
-    interrupted: bool,
+fn default_database_path() -> io::Result<PathBuf> {
+    match env::var_os("STATA_BRIDGE_DATA_PATH").filter(|var| !var.is_empty()) {
+        Some(path) => Ok(std::path::absolute(path)?.join(".stata-bridge/worker.db")),
+        None => Ok(StataBridgeConfig::data_dir()?.join("worker.db")),
+    }
 }
 
 pub(super) fn run(args: RunArgs) -> Result<()> {
-    let db = history::default_cli_database_path()?;
+    let db = default_database_path()?;
     if args.db_path {
         println!("{}", db.display());
         return Ok(());
@@ -130,35 +109,20 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     }
     let mut config = StataWorkerConfig::new(worker, stata);
     config.current_dir = Some(working_dir.clone());
-    let mut history = History::open(&db)?;
     let interactive = !batch && io::stdin().is_terminal() && io::stdout().is_terminal();
     let editor = interactive.then(DefaultEditor::new).transpose()?;
-    let active = Arc::new(Mutex::new(Active::default()));
-    let handler = Arc::clone(&active);
+    let mut options = RunOptions::new(db);
+    let interrupt = options.interrupt_handle();
     ctrlc::set_handler(move || {
-        let mut current = handler.lock().unwrap();
-        if let Some(task) = &current.task
-            && task.interrupt().is_ok()
-        {
-            current.interrupted = true;
-        }
+        interrupt.interrupt();
     })?;
-    let started = chrono::Local::now();
     if batch || args.log.is_some() {
-        let path = args.log.as_ref().and_then(|path| path.as_deref());
-        history.open_log(path, &working_dir, &started)?;
+        options.log = Some(args.log.flatten().map_or(RunLog::InWorkspace, RunLog::Path));
     }
-    let mut session = StataSession::spawn_journaled(&config, Default::default())?;
-    history.start(
-        &config.installation,
-        session.pid().ok_or("No worker PID")?,
-        started.timestamp_micros(),
-        &working_dir,
-    )?;
+    let mut session = RunSession::spawn(&config, options)?;
     let outcome = (|| {
-        history.check_log()?;
         for (path, command) in startup_commands {
-            let rc = run_command(&mut session, &mut history, &active, &command)?;
+            let rc = print_run(&mut session, &command)?;
             if rc != 0 {
                 return Err(format!(
                     "Do-file {} failed with Stata return code {rc}.",
@@ -171,46 +135,24 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
             return Ok(());
         }
         match args.transport {
-            Transport::Stdio => stdio(&mut session, &mut history, &active, editor),
+            Transport::Stdio => stdio(&mut session, editor),
         }
     })();
     let shutdown = session.shutdown();
-    let closed = history.close();
     outcome?;
-    shutdown?;
-    closed
+    shutdown
 }
 
-fn run_command(
-    session: &mut StataSession,
-    history: &mut History,
-    active: &Mutex<Active>,
-    code: &str,
-) -> Result<i32> {
-    history.begin(code)?;
-    let outcome = output::execute(session, history, active, code);
-    let was_interrupted = std::mem::take(&mut *active.lock().unwrap()).interrupted;
-    match outcome {
-        Ok(rc) => {
-            history.finish(Some(rc), was_interrupted)?;
-            history.check_log()?;
-            Ok(rc)
-        }
-        Err(err) => {
-            let recorded = history.append("error", &err.to_string());
-            history.finish(None, was_interrupted)?;
-            recorded?;
-            Err(err)
-        }
-    }
+fn print_run(session: &mut RunSession, code: &str) -> Result<i32> {
+    let mut stdout = io::stdout().lock();
+    let receipt = session.run(code, |output| {
+        stdout.write_all(output.text.as_bytes())?;
+        stdout.flush()
+    })?;
+    Ok(receipt.return_code)
 }
 
-fn stdio(
-    session: &mut StataSession,
-    history: &mut History,
-    active: &Mutex<Active>,
-    mut editor: Option<DefaultEditor>,
-) -> Result<()> {
+fn stdio(session: &mut RunSession, mut editor: Option<DefaultEditor>) -> Result<()> {
     let interactive = editor.is_some();
     let mut failed = false;
     let mut paste = input::Paste::default();
@@ -218,7 +160,7 @@ fn stdio(
         let input = if let Some(editor) = editor.as_mut() {
             paste.read(editor)
         } else {
-            input::read_codeblock(&mut io::stdin().lock())
+            read_codeblock(&mut io::stdin().lock())
         };
         let code = match input {
             Ok(None) => break,
@@ -236,7 +178,7 @@ fn stdio(
         if let Some(editor) = editor.as_mut() {
             editor.add_history_entry(code.as_str())?;
         }
-        failed |= run_command(session, history, active, &code)? != 0;
+        failed |= print_run(session, &code)? != 0;
     }
     if failed && !interactive {
         return Err("At least one Stata command failed.".into());
