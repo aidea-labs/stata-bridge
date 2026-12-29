@@ -13,7 +13,10 @@ use std::{
     error::Error,
     fmt, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub use input::{collect_block, read_codeblock};
@@ -81,16 +84,22 @@ struct Active {
     interrupted: bool,
 }
 
-/// A handle that can interrupt the active command from another thread.
+#[derive(Default)]
+struct RunControl {
+    active: Mutex<Active>,
+    cancelled: AtomicBool,
+}
+
+/// A handle for interrupting or cancelling a numbered session from another thread.
 #[derive(Clone, Default)]
-pub struct RunInterrupt(Arc<Mutex<Active>>);
+pub struct RunInterrupt(Arc<RunControl>);
 
 impl RunInterrupt {
     /// Request a Stata break if a command is active.
     ///
     /// Returns false when there is no active command or Stata rejects the request.
     pub fn interrupt(&self) -> bool {
-        let mut active = self.0.lock().unwrap();
+        let mut active = self.0.active.lock().unwrap();
         if let Some(task) = &active.task
             && task.interrupt().is_ok()
         {
@@ -99,6 +108,27 @@ impl RunInterrupt {
         } else {
             false
         }
+    }
+
+    /// Stop admitting commands for this session and request a break for its active command.
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        self.interrupt();
+    }
+
+    /// Whether this session should stop admitting commands.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Stata run session cancelled.",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -143,8 +173,9 @@ pub struct RunSession {
 }
 
 impl RunSession {
-    /// Start a worker and record its initialization in the configured history.
+    /// Start a worker. Its initialization is recorded with the first admitted command.
     pub fn spawn(config: &StataWorkerConfig, options: RunOptions) -> Result<Self> {
+        options.interrupt.check_cancelled()?;
         let workspace = config
             .current_dir
             .as_ref()
@@ -160,13 +191,17 @@ impl RunSession {
             };
             history.open_log(path, &workspace, &started)?;
         }
+        if let Err(err) = options.interrupt.check_cancelled() {
+            history.close()?;
+            return Err(err.into());
+        }
         let session = StataSession::spawn_journaled(&config, options.session_config)?;
-        history.start(
+        history.remember_start(
             &config.installation,
             session.pid().ok_or("No worker PID")?,
             started.timestamp_micros(),
             &workspace,
-        )?;
+        );
         Ok(Self {
             session: Some(session),
             history,
@@ -193,18 +228,36 @@ impl RunSession {
         code: &str,
         on_output: impl FnMut(RunOutput<'_>) -> io::Result<()>,
     ) -> Result<RunReceipt> {
+        self.interrupt.check_cancelled()?;
         let session = self.session.as_mut().ok_or("Stata run session is closed")?;
         self.history.check_log()?;
-        let run_id = self.history.begin(code)?;
-        let outcome = output::execute(
-            session,
-            &mut self.history,
-            &self.interrupt.0,
-            run_id,
-            code,
-            on_output,
-        );
-        let interrupted = std::mem::take(&mut *self.interrupt.0.lock().unwrap()).interrupted;
+        let prepared = output::prepare(code);
+        let (run_id, submitted) = {
+            let mut active = self.interrupt.0.active.lock().unwrap();
+            self.interrupt.check_cancelled()?;
+            self.history.begin(code, prepared.is_ok(), || {
+                // Admission can wait for SQLite's writer lock.
+                self.interrupt.check_cancelled()?;
+                Ok(prepared.and_then(|(command, source)| {
+                    let (task, stream) = output::submit(session, command)?;
+                    active.task = Some(task.clone());
+                    Ok((task, stream, source))
+                }))
+            })?
+        };
+        self.history.mirror_command();
+        let outcome = submitted.and_then(|(task, stream, source)| {
+            output::relay(
+                &mut self.history,
+                run_id,
+                code,
+                source.is_some(),
+                task,
+                stream,
+                on_output,
+            )
+        });
+        let interrupted = std::mem::take(&mut *self.interrupt.0.active.lock().unwrap()).interrupted;
         let finish = || -> Result<RunReceipt> {
             match outcome {
                 Ok(return_code) => {
@@ -264,4 +317,21 @@ pub fn do_command(path: &Path) -> Result<String> {
             )
         })?;
     Ok(format!("do \"{literal}\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_persists_between_commands() {
+        let handle = RunInterrupt::default();
+        assert!(!handle.interrupt());
+        assert!(!handle.is_cancelled());
+        handle.clone().cancel();
+        assert_eq!(
+            handle.check_cancelled().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
 }

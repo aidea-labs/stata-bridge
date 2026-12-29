@@ -355,6 +355,85 @@ fn error_is_printed_once_and_does_not_poison_subsequent_input() {
 
 #[test]
 #[ignore = "requires licensed Stata"]
+fn exiting_without_a_command_does_not_record_a_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    success(execute(root, &["--log", "empty.log"], "\nexit\n"));
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let counts: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM workers), (SELECT count(*) FROM runs)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (0, 0));
+    let log = std::fs::read_to_string(root.join("empty.log")).unwrap();
+    assert!(
+        !log.contains("Stata initialization") && log.contains("closed on:"),
+        "{log}"
+    );
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
+fn preparation_failure_is_recorded_alongside_initialization() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let scratch = root.join("stata$files");
+    std::fs::create_dir(&scratch).unwrap();
+    let mut child = licensed_cli(root)
+        .env("TMPDIR", scratch)
+        .args(["run", "--log", "failure.log"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let code = "display 123 ///\n + 1";
+    writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
+    let result = child.wait_with_output().unwrap();
+    let error = "Invalid temporary directory for Stata include";
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&result.stderr).trim(), error);
+    let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+    let runs = db
+        .prepare("SELECT run_id, command, status FROM runs ORDER BY run_id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        runs,
+        [
+            (0, "Stata initialization".into(), "Done".into()),
+            (1, code.into(), "Fail".into())
+        ]
+    );
+    let recorded: String = db
+        .query_row(
+            "SELECT content FROM outputs WHERE run_id=1 AND kind='error'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, error);
+    let log = std::fs::read_to_string(root.join("failure.log")).unwrap();
+    assert!(
+        log.contains(&format!(". display 123 ///\n>  + 1\n{error}")),
+        "{log}"
+    );
+}
+
+#[test]
+#[ignore = "requires licensed Stata"]
 fn full_multiline_commands_and_do_file_abbreviations_run_in_one_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -501,4 +580,233 @@ fn batch_stops_on_failure_and_honors_an_explicit_log() {
         })
         .unwrap();
     assert_eq!(runs, 1);
+}
+
+#[cfg(unix)]
+mod batch_interrupt {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::Child,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    struct BatchChild(Child);
+
+    impl Drop for BatchChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn spawn(command: &mut Command) -> BatchChild {
+        BatchChild(
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn wait_for_marker(child: &mut BatchChild, path: &Path) {
+        let start = Instant::now();
+        while !path.exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "CLI exited before {}",
+                path.display()
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "Missing {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn interrupt(child: &BatchChild) {
+        // Signal only the test-owned CLI. Its worker has its own process group.
+        assert_eq!(
+            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+    }
+
+    fn assert_cancelled(mut child: BatchChild) {
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "Batch did not exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        let mut stderr = String::new();
+        use std::io::Read;
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("Stata batch cancelled."), "{stderr}");
+    }
+
+    fn runs(root: &Path) -> Vec<(String, String, Option<i32>)> {
+        let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+        let closed: bool = db
+            .query_row("SELECT closed_at IS NOT NULL FROM workers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(closed);
+        db.prepare("SELECT command,status,return_code FROM runs ORDER BY run_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires licensed Stata"]
+    fn interrupt_during_worker_startup_starts_no_batch_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cli_copy = root.join("stata-cli");
+        fs::copy(env!("CARGO_BIN_EXE_stata-cli"), &cli_copy).unwrap();
+        let worker_wrapper = root.join("stata-worker");
+        fs::write(
+            &worker_wrapper,
+            r#"#!/bin/sh
+: > worker-starting
+attempt=0
+while [ "$attempt" -lt 100 ]; do
+    if [ -f allow-worker-start ]; then
+        exec "$TEST_REAL_STATA_WORKER" "$@"
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.05
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&worker_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join("first.do"),
+            "display \"first file must not run\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("second.do"),
+            "display \"second file must not run\"\n",
+        )
+        .unwrap();
+        let mut child = spawn(
+            Command::new(&cli_copy)
+                .envs(
+                    licensed_cli(root)
+                        .get_envs()
+                        .filter_map(|(key, value)| value.map(|value| (key, value))),
+                )
+                .current_dir(root)
+                .env("TEST_REAL_STATA_WORKER", env!("CARGO_BIN_EXE_stata-worker"))
+                .args([
+                    "run",
+                    "--batch",
+                    "first.do",
+                    "second.do",
+                    "--log",
+                    "startup.log",
+                ]),
+        );
+        wait_for_marker(&mut child, &root.join("worker-starting"));
+        interrupt(&child);
+        fs::write(root.join("allow-worker-start"), "").unwrap();
+        assert_cancelled(child);
+        let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
+        let counts: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM workers), (SELECT count(*) FROM runs)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 0));
+        let log = fs::read_to_string(root.join("startup.log")).unwrap();
+        assert!(
+            !log.contains("first.do") && !log.contains("second.do") && log.contains("closed on:"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires licensed Stata"]
+    fn interrupt_running_file_preserves_its_output_and_skips_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("first.do"), "display \"Completed first file\"\n").unwrap();
+        fs::write(
+            root.join("active.do"),
+            r#"display "Before the interruption"
+quietly {
+    file open ready using "active-started", write text
+    file write ready "ready"
+    file close ready
+    forvalues i = 1/50 {
+        sleep 250
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("later.do"),
+            "display \"Later file must not run\"\n",
+        )
+        .unwrap();
+        let mut child = spawn(licensed_cli(root).args([
+            "run",
+            "--batch",
+            "first.do",
+            "active.do",
+            "later.do",
+            "--log",
+            "running.log",
+        ]));
+        wait_for_marker(&mut child, &root.join("active-started"));
+        interrupt(&child);
+        assert_cancelled(child);
+        assert_eq!(
+            runs(root),
+            [
+                ("Stata initialization".into(), "Done".into(), Some(0)),
+                ("do \"first.do\"".into(), "Done".into(), Some(0)),
+                ("do \"active.do\"".into(), "Interrupt".into(), Some(1)),
+            ]
+        );
+        let log = fs::read_to_string(root.join("running.log")).unwrap();
+        assert!(
+            log.contains("Completed first file") && log.contains("--Break--"),
+            "{log}"
+        );
+        assert!(
+            log.contains("closed on:") && !log.contains("later.do"),
+            "{log}"
+        );
+    }
 }

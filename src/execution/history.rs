@@ -7,7 +7,7 @@ use std::{
     fs::{self, DirBuilder, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -50,10 +50,20 @@ fn now() -> i64 {
 pub(super) struct History {
     db: Connection,
     session: String,
+    startup: Option<Startup>,
     run: u64,
     sequence: u64,
     log: Option<SessionLog>,
     log_error: Option<io::Error>,
+}
+
+struct Startup {
+    installation: StataInstallation,
+    workspace: PathBuf,
+    author: String,
+    pid: u32,
+    started: i64,
+    ready: i64,
 }
 
 impl History {
@@ -141,6 +151,7 @@ impl History {
         Ok(Self {
             db,
             session: format!("{:032x}", u128::from_be_bytes(nonce)),
+            startup: None,
             run: 0,
             sequence: 0,
             log: None,
@@ -165,44 +176,76 @@ impl History {
         }
     }
 
-    pub fn start(
+    pub fn remember_start(
         &mut self,
         stata: &StataInstallation,
         pid: u32,
         started: i64,
         workspace: &Path,
-    ) -> Result<()> {
-        let tx = self.db.transaction()?;
+    ) {
+        let ready = now();
         let author = whoami::username()
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "StataUser".into());
-        tx.execute(
-            "INSERT INTO workers(session_id,worker_id,pid,workspace,author,stata_path,stata_version,stata_edition,created_at)
-             VALUES (?,?,?,?,?,?,?,?,?)",
-            params![self.session, &self.session[..8], pid, workspace.to_string_lossy(), author,
-                    stata.entry_path.to_string_lossy(),stata.version,format!("{:?}",stata.edition),started])?;
-        tx.execute("INSERT INTO runs(session_id,run_id,command,status,submitted_at,started_at,finished_at,return_code)
-                    VALUES (?1,0,'Stata initialization','Done',?2,?2,?3,0)",params![self.session,started,now()])?;
-        tx.commit()?;
-        Ok(())
+        self.startup = Some(Startup {
+            installation: stata.clone(),
+            workspace: workspace.to_owned(),
+            author,
+            pid,
+            started,
+            ready,
+        });
     }
 
     pub fn session_id(&self) -> &str {
         &self.session
     }
 
-    pub fn begin(&mut self, command: &str) -> Result<u64> {
+    /// Commit initialization and the first command in the same transaction.
+    /// A dispatch cancellation rolls back the tentative rows.
+    pub fn begin<T>(
+        &mut self,
+        command: &str,
+        prepared: bool,
+        submit: impl FnOnce() -> Result<T>,
+    ) -> Result<(u64, T)> {
         let run_id = self.run.checked_add(1).ok_or("Stata run ID overflow")?;
-        self.db.execute(
+        let submitted = now();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(startup) = &self.startup {
+            tx.execute(
+                "INSERT INTO workers(session_id,worker_id,pid,workspace,author,stata_path,stata_version,stata_edition,created_at)
+                 VALUES (?,?,?,?,?,?,?,?,?)",
+                params![self.session, &self.session[..8], startup.pid, startup.workspace.to_string_lossy(),
+                        startup.author, startup.installation.entry_path.to_string_lossy(), startup.installation.version,
+                        format!("{:?}", startup.installation.edition), startup.started],
+            )?;
+            tx.execute(
+                "INSERT INTO runs(session_id,run_id,command,status,submitted_at,started_at,finished_at,return_code)
+                 VALUES (?1,0,'Stata initialization','Done',?2,?2,?3,0)",
+                params![self.session, startup.started, startup.ready],
+            )?;
+        }
+        tx.execute(
             "INSERT INTO runs(session_id,run_id,command,status,submitted_at,started_at)
-                    VALUES (?1,?2,?3,'Running',?4,?4)",
-            params![self.session, run_id, command, now()],
+             VALUES (?1,?2,?3,'Running',?4,?5)",
+            params![
+                self.session,
+                run_id,
+                command,
+                submitted,
+                prepared.then_some(now())
+            ],
         )?;
+        let result = submit()?;
+        tx.commit()?;
+        self.startup = None;
         self.run = run_id;
         self.sequence = 0;
-        self.mirror_command();
-        Ok(run_id)
+        Ok((run_id, result))
     }
 
     pub fn next_sequence(&self) -> u64 {
@@ -255,7 +298,7 @@ impl History {
         Ok(status)
     }
 
-    fn mirror_command(&mut self) {
+    pub fn mirror_command(&mut self) {
         let Some(log) = &mut self.log else { return };
         if self.log_error.is_some() {
             return;
@@ -272,10 +315,12 @@ impl History {
     }
 
     pub fn close(&mut self) -> Result<()> {
-        self.db.execute(
-            "UPDATE workers SET closed_at=? WHERE session_id=?",
-            params![now(), self.session],
-        )?;
+        if self.run != 0 {
+            self.db.execute(
+                "UPDATE workers SET closed_at=? WHERE session_id=?",
+                params![now(), self.session],
+            )?;
+        }
         self.check_log()?;
         if let Some(mut log) = self.log.take() {
             log.close()?;
@@ -329,9 +374,9 @@ mod tests {
             0
         );
         assert_ne!(first.session, second.session);
-        first.begin("do long.do").unwrap();
+        first.begin("do long.do", true, || Ok(())).unwrap();
         first.append("text", "running").unwrap();
-        second.begin("display 42").unwrap();
+        second.begin("display 42", true, || Ok(())).unwrap();
         second.append("text", "42\n").unwrap();
         second.finish(Some(0), false).unwrap();
         first.finish(Some(1), true).unwrap();

@@ -80,6 +80,18 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         return Ok(());
     }
     let batch = !args.batch.is_empty();
+    let interactive = !batch && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let editor = interactive.then(DefaultEditor::new).transpose()?;
+    let mut options = RunOptions::new(db);
+    let interrupt = options.interrupt_handle();
+    let signal = interrupt.clone();
+    ctrlc::set_handler(move || {
+        if batch {
+            signal.cancel();
+        } else {
+            signal.interrupt();
+        }
+    })?;
     let startup_commands = args
         .setup
         .iter()
@@ -109,17 +121,13 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     }
     let mut config = StataWorkerConfig::new(worker, stata);
     config.current_dir = Some(working_dir.clone());
-    let interactive = !batch && io::stdin().is_terminal() && io::stdout().is_terminal();
-    let editor = interactive.then(DefaultEditor::new).transpose()?;
-    let mut options = RunOptions::new(db);
-    let interrupt = options.interrupt_handle();
-    ctrlc::set_handler(move || {
-        interrupt.interrupt();
-    })?;
     if batch || args.log.is_some() {
         options.log = Some(args.log.flatten().map_or(RunLog::InWorkspace, RunLog::Path));
     }
-    let mut session = RunSession::spawn(&config, options)?;
+    let mut session = match RunSession::spawn(&config, options) {
+        Err(_) if interrupt.is_cancelled() => return Err("Stata batch cancelled.".into()),
+        result => result?,
+    };
     let outcome = (|| {
         for (path, command) in startup_commands {
             let rc = print_run(&mut session, &command)?;
@@ -139,6 +147,9 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         }
     })();
     let shutdown = session.shutdown();
+    if interrupt.is_cancelled() {
+        return Err("Stata batch cancelled.".into());
+    }
     outcome?;
     shutdown
 }
