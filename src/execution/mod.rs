@@ -163,6 +163,12 @@ impl RunOptions {
     pub fn interrupt_handle(&self) -> RunInterrupt {
         self.interrupt.clone()
     }
+
+    /// Use a handle owned by the caller for the lifetime of this session.
+    pub fn with_interrupt(mut self, interrupt: RunInterrupt) -> Self {
+        self.interrupt = interrupt;
+        self
+    }
 }
 
 /// A private Stata worker with durable, independently numbered executions.
@@ -217,6 +223,25 @@ impl RunSession {
     /// Obtain a handle for interrupting this session's active command.
     pub fn interrupt_handle(&self) -> RunInterrupt {
         self.interrupt.clone()
+    }
+
+    /// Read the active dataset's observation and variable counts without recording a run.
+    pub fn dataset_dimensions(&mut self) -> Result<(u64, u64)> {
+        self.interrupt.check_cancelled()?;
+        let session = self.session.as_mut().ok_or("Stata run session is closed")?;
+        let result = session.execute(r#"display %21.0f c(N) " " %21.0f c(k)"#)?;
+        if result.return_code != 0 {
+            return Err(format!("Stata r({}): {}", result.return_code, result.output).into());
+        }
+        let mut counts = result.output.split_whitespace();
+        match (
+            counts.next().and_then(|n| n.parse().ok()),
+            counts.next().and_then(|n| n.parse().ok()),
+            counts.next(),
+        ) {
+            (Some(observations), Some(variables), None) => Ok((observations, variables)),
+            _ => Err(format!("Unexpected Stata output: {}", result.output).into()),
+        }
     }
 
     /// Execute one command or complete block, preserving its SQLite run ID.

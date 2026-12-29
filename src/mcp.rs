@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     env, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -7,30 +6,34 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use directories::BaseDirs;
 use rmcp::{
     Json, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{Icon, ImageContent, Implementation, JsonObject, ServerCapabilities, ServerConfig},
+    model::{Icon, Implementation, JsonObject, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::{Deserialize, Serialize};
 use stata_bridge::{
-    StataError, StataSession, StataWorkerConfig,
+    StataError, StataWorkerConfig,
     config::StataBridgeConfig,
     discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
+    execution::{ExecutionError, RunFailure, RunInterrupt, RunOptions, RunSession, RunStatus},
     help::HelpCatalog,
 };
 
 #[derive(Clone)]
 struct StataMcp {
     installation: StataInstallation,
-    // StataSession owns the worker. Start with None until Stata is needed.
-    session: Arc<Mutex<Option<StataSession>>>,
+    session: Arc<Mutex<Option<RunSession>>>,
+    interrupt: RunInterrupt,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
-struct RunCodeblocksArgs {
+#[serde(deny_unknown_fields)]
+struct RunArgs {
+    /// Complete Stata commands or multiline blocks, executed in array order.
     codeblocks: Vec<String>,
 }
 
@@ -54,30 +57,113 @@ struct SnapshotArgs {
     path: PathBuf,
 }
 
-#[allow(dead_code)]
 #[derive(Serialize, schemars::JsonSchema)]
-enum RunStatus {
-    Pending,
-    Running,
+enum BlockStatus {
     Done,
     /// The block failed or was skipped after an earlier failure in this batch.
     Fail,
     Interrupt,
 }
 
-#[allow(dead_code)]
-#[derive(Serialize, schemars::JsonSchema)]
-#[serde(untagged)]
-enum RunOutput {
-    Text(String),
-    Image(ImageContent),
+impl From<RunStatus> for BlockStatus {
+    fn from(status: RunStatus) -> Self {
+        match status {
+            RunStatus::Done => Self::Done,
+            RunStatus::Fail => Self::Fail,
+            RunStatus::Interrupted => Self::Interrupt,
+        }
+    }
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct RunRecord {
+    /// SQLite run ID. Absent when the block was never admitted.
+    run_id: Option<u64>,
     command: String,
-    status: RunStatus,
-    result: Option<RunOutput>,
+    status: BlockStatus,
+    return_code: Option<i32>,
+    output: String,
+    /// The terminal output is preserved in SQLite when this preview is clipped.
+    output_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct RunResult {
+    session_id: String,
+    runs: Vec<RunRecord>,
+}
+
+const MAX_RUN_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn run_batch(session: &mut RunSession, codeblocks: Vec<String>) -> RunResult {
+    let mut runs = Vec::with_capacity(codeblocks.len());
+    let mut failed = false;
+    let mut output_budget = MAX_RUN_OUTPUT_BYTES;
+    for command in codeblocks {
+        if failed {
+            runs.push(RunRecord {
+                run_id: None,
+                command,
+                status: BlockStatus::Fail,
+                return_code: None,
+                output: String::new(),
+                output_truncated: false,
+                error: Some("Skipped after an earlier block failed or was interrupted.".into()),
+            });
+            continue;
+        }
+
+        let mut output = String::new();
+        let mut output_truncated = false;
+        let outcome = session.run(&command, |chunk| {
+            let len = chunk
+                .text
+                .floor_char_boundary(chunk.text.len().min(output_budget));
+            output.push_str(&chunk.text[..len]);
+            output_budget -= len;
+            if len < chunk.text.len() {
+                output_truncated = true;
+                output_budget = 0;
+            }
+            Ok(())
+        });
+        let (run_id, status, return_code, error) = match outcome {
+            Ok(receipt) => {
+                failed = receipt.status != RunStatus::Done;
+                (
+                    Some(receipt.run_id),
+                    receipt.status.into(),
+                    Some(receipt.return_code),
+                    None,
+                )
+            }
+            Err(err) => {
+                failed = true;
+                (
+                    err.downcast_ref::<RunFailure>()
+                        .map(|failure| failure.run_id),
+                    BlockStatus::Fail,
+                    None,
+                    Some(err.to_string()),
+                )
+            }
+        };
+        runs.push(RunRecord {
+            run_id,
+            command,
+            status,
+            return_code,
+            output,
+            output_truncated,
+            error,
+        });
+    }
+    RunResult {
+        session_id: session.session_id().to_owned(),
+        runs,
+    }
 }
 
 // Internal functions, not MCP tools.
@@ -86,6 +172,7 @@ impl StataMcp {
         Ok(Self {
             installation: Self::select_stata()?,
             session: Arc::default(),
+            interrupt: RunInterrupt::default(),
         })
     }
 
@@ -140,7 +227,7 @@ impl StataMcp {
         Ok(selected)
     }
 
-    fn start_worker(&self) -> Result<StataSession, StataError> {
+    fn start_worker(&self) -> Result<RunSession, ExecutionError> {
         let executable = env::current_exe()
             .map_err(|e| StataError::WorkerStart(e.into()))?
             .with_file_name("stata-worker");
@@ -154,16 +241,21 @@ impl StataMcp {
                     ),
                 )
                 .into(),
-            ));
+            )
+            .into());
         }
 
-        StataSession::spawn(
+        let dirs = BaseDirs::new().ok_or("Unable to locate the Stata-MCP home directory")?;
+        let options = RunOptions::new(dirs.home_dir().join(".statamcp/worker.db"))
+            .with_interrupt(self.interrupt.clone());
+        RunSession::spawn(
             &StataWorkerConfig::new(executable, self.installation.clone()),
-            Default::default(),
+            options,
         )
     }
 
-    fn finish_worker(&self) -> Result<(), StataError> {
+    fn finish_worker(&self) -> Result<(), ExecutionError> {
+        self.interrupt.cancel();
         let session = self.session.lock().map_err(|_| StataError::Closed)?.take();
         if let Some(mut session) = session {
             session.shutdown()?;
@@ -173,12 +265,15 @@ impl StataMcp {
 
     async fn with_session<T: Send + 'static>(
         &self,
-        action: impl FnOnce(&mut StataSession) -> Result<T, StataError> + Send + 'static,
+        action: impl FnOnce(&mut RunSession) -> Result<T, ExecutionError> + Send + 'static,
     ) -> Result<T, String> {
         let mcp = self.clone();
         // Keep blocking Stata calls off the MCP event loop. Only one caller can initialize.
         tokio::task::spawn_blocking(move || {
             let mut slot = mcp.session.lock().map_err(|_| StataError::Closed)?;
+            if mcp.interrupt.is_cancelled() {
+                return Err(StataError::Closed.into());
+            }
             let active = match &mut *slot {
                 Some(active) => active,
                 None => slot.insert(mcp.start_worker()?),
@@ -193,38 +288,26 @@ impl StataMcp {
 
 #[tool_router]
 impl StataMcp {
-    #[tool(description = "Run Stata code blocks in order. Not implemented yet.")]
-    async fn run_codeblocks(
+    #[tool(
+        description = "Run Stata code blocks in order in a persistent session. Return run IDs and output. Stop at the first failure."
+    )]
+    async fn run(
         &self,
-        Parameters(RunCodeblocksArgs {
-            codeblocks: _codeblocks,
-        }): Parameters<RunCodeblocksArgs>,
-    ) -> Json<BTreeMap<u64, RunRecord>> {
-        todo!(
-            "Start the worker on demand, assign increasing run IDs per command, report each completed command and return all records keyed by run ID"
-        )
+        Parameters(RunArgs { codeblocks }): Parameters<RunArgs>,
+    ) -> Result<Json<RunResult>, String> {
+        if codeblocks.is_empty() || codeblocks.iter().any(|block| block.trim().is_empty()) {
+            return Err("Provide at least one code block, and leave no block empty.".into());
+        }
+        self.with_session(move |session| Ok(Json(run_batch(session, codeblocks))))
+            .await
     }
 
     #[tool(description = "Return observation and variable counts for the current Stata dataset.")]
     async fn inspect_data(&self) -> Result<Json<JsonObject>, String> {
-        let result = self
-            .with_session(|session| session.execute(r#"display %21.0f c(N) " " %21.0f c(k)"#))
-            .await?;
-        if result.return_code != 0 {
-            return Err(format!(
-                "Stata r({}): {}",
-                result.return_code, result.output
-            ));
-        }
-        let mut counts = result.output.split_whitespace();
+        let (observations, variables) = self.with_session(RunSession::dataset_dimensions).await?;
         let mut summary = JsonObject::new();
-        for key in ["observations", "variables"] {
-            let count = counts
-                .next()
-                .and_then(|n| n.parse::<u64>().ok())
-                .ok_or_else(|| format!("Unexpected Stata output: {}", result.output))?;
-            summary.insert(key.into(), count.into());
-        }
+        summary.insert("observations".into(), observations.into());
+        summary.insert("variables".into(), variables.into());
         Ok(Json(summary))
     }
 
@@ -304,7 +387,7 @@ impl ServerHandler for StataMcp {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // stdout is reserved for MCP messages. Send diagnostics to stderr.
     let mcp = StataMcp::new()?;
     let server = mcp.clone().serve(stdio()).await?;

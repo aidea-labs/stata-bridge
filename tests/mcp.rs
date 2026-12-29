@@ -181,7 +181,7 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
                 "export_to_dofile",
                 "help",
                 "inspect_data",
-                "run_codeblocks",
+                "run",
                 "worker_snapshot_reload",
                 "worker_snapshot_save"
             ]
@@ -194,7 +194,7 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
                 .unwrap()
                 .input_schema
         };
-        let run = schema("run_codeblocks");
+        let run = schema("run");
         assert_eq!(run["required"], json!(["codeblocks"]));
         let blocks = &run["properties"]["codeblocks"];
         assert_eq!(blocks["type"], "array");
@@ -218,10 +218,17 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
             assert_eq!(client.call_tool(request).await?.is_error, Some(true));
         }
 
-        let missing = client
-            .call_tool(CallToolRequestParams::new("run_codeblocks"))
-            .await?;
+        let missing = client.call_tool(CallToolRequestParams::new("run")).await?;
         assert_eq!(missing.is_error, Some(true));
+
+        let empty = client
+            .call_tool(
+                CallToolRequestParams::new("run")
+                    .with_arguments(serde_json::from_value(json!({"codeblocks": []}))?),
+            )
+            .await?;
+        assert_eq!(empty.is_error, Some(true));
+        assert!(!home.path().join(".statamcp/worker.db").exists());
 
         client.cancel().await?;
         assert!(server.wait().await?.success());
@@ -262,23 +269,79 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         client.list_all_tools().await?;
         assert!(children().is_empty());
 
+        let database = dir.path().join(".statamcp/worker.db");
         let inspect = || client.call_tool(CallToolRequestParams::new("inspect_data"));
+        let run =
+            |blocks: &[&str]| {
+                client.call_tool(CallToolRequestParams::new("run").with_arguments(
+                    serde_json::from_value(json!({ "codeblocks": blocks })).unwrap(),
+                ))
+            };
         // A missing worker must not leave a failed session cached.
-        assert_eq!(inspect().await?.is_error, Some(true));
+        assert_eq!(run(&["display 1"]).await?.is_error, Some(true));
+        assert!(!database.exists());
         symlink(
             env!("CARGO_BIN_EXE_stata-worker"),
             dir.path().join("stata-worker"),
         )?;
 
-        let (a, b) = tokio::try_join!(inspect(), inspect())?;
+        let first = run(&["sysuse auto, clear", "display _N"])
+            .await?
+            .into_typed::<serde_json::Value>()?;
+        let session = first["session_id"].as_str().unwrap();
+        assert_eq!(first["runs"][0]["run_id"], 1);
+        assert_eq!(first["runs"][0]["status"], "Done");
+        assert_eq!(first["runs"][1]["run_id"], 2);
+        assert_eq!(first["runs"][1]["return_code"], 0);
+        assert_eq!(first["runs"][1]["output"].as_str().unwrap().trim(), "74");
         let worker = children();
         assert_eq!(worker.lines().count(), 1);
-        for reply in [a, b, inspect().await?] {
+
+        let (a, b) = tokio::try_join!(inspect(), inspect())?;
+        for reply in [a, b] {
             assert_eq!(
                 reply.into_typed::<serde_json::Value>()?,
-                json!({"observations": 0, "variables": 0})
+                json!({"observations": 74, "variables": 12})
             );
         }
+
+        let failed = run(&["display no_such_var", "display 123456"])
+            .await?
+            .into_typed::<serde_json::Value>()?;
+        assert_eq!(failed["session_id"], session);
+        assert_eq!(failed["runs"][0]["run_id"], 3);
+        assert_eq!(failed["runs"][0]["return_code"], 111);
+        assert_eq!(failed["runs"][0]["status"], "Fail");
+        assert_eq!(failed["runs"][1]["status"], "Fail");
+        assert!(failed["runs"][1]["run_id"].is_null());
+        assert!(
+            failed["runs"][1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("Skipped")
+        );
+        assert_eq!(failed["runs"][1]["output"], "");
+
+        let last = run(&["display _N + 1"])
+            .await?
+            .into_typed::<serde_json::Value>()?;
+        assert_eq!(last["session_id"], session);
+        assert_eq!(last["runs"][0]["run_id"], 4);
+        assert_eq!(last["runs"][0]["output"].as_str().unwrap().trim(), "75");
+
+        let large = run(&[r#"quietly {
+    forvalues i = 1/700 {
+        noisily display _dup(40) "预览"
+    }
+}"#])
+            .await?
+            .into_typed::<serde_json::Value>()?;
+        let preview = large["runs"][0]["output"].as_str().unwrap();
+        assert_eq!(large["runs"][0]["run_id"], 5);
+        assert_eq!(large["runs"][0]["status"], "Done");
+        assert_eq!(large["runs"][0]["output_truncated"], true);
+        assert!(!preview.is_empty() && preview.len() <= 64 * 1024);
+
         assert_eq!(children(), worker);
         client.cancel().await?;
         assert!(server.wait().await?.success());
@@ -288,6 +351,36 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+
+        let db = rusqlite::Connection::open(database)?;
+        let recorded = db
+            .prepare("SELECT run_id, status FROM runs WHERE session_id=? ORDER BY run_id")?
+            .query_map([session], |row| {
+                Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            recorded,
+            [
+                (0, "Done".into()),
+                (1, "Done".into()),
+                (2, "Done".into()),
+                (3, "Fail".into()),
+                (4, "Done".into()),
+                (5, "Done".into()),
+            ]
+        );
+        assert!(db.query_row(
+            "SELECT closed_at IS NOT NULL FROM workers WHERE session_id=?",
+            [session],
+            |row| row.get::<_, bool>(0)
+        )?);
+        let stored: usize = db.query_row(
+            "SELECT sum(length(CAST(content AS BLOB))) FROM outputs WHERE session_id=? AND run_id=5",
+            [session],
+            |row| row.get(0),
+        )?;
+        assert!(stored > 64 * 1024 && stored > preview.len());
         Ok(())
     })
     .await?
