@@ -290,38 +290,46 @@ fn log_mirrors_sqlite_in_order_in_the_initial_working_dir() {
     let session: String = db
         .query_row("SELECT session_id FROM workers", [], |row| row.get(0))
         .unwrap();
-    assert!(log.contains(&format!("Session {session}")));
+    assert!(log.contains(&format!("name:  stata_bridge_{session}")));
+    assert!(log.contains("log type:  text"));
     let mut statement = db
         .prepare(
-            "SELECT r.run_id,r.command, GROUP_CONCAT(o.content,'')
+            "SELECT r.command, GROUP_CONCAT(o.content,'')
          FROM runs r JOIN (SELECT * FROM outputs ORDER BY sequence) o USING(session_id,run_id)
          GROUP BY r.run_id ORDER BY r.run_id",
         )
         .unwrap();
     let sections = statement
         .query_map([], |row| {
-            let id: i64 = row.get(0)?;
-            let command: String = row.get(1)?;
-            let content: String = row.get(2)?;
-            Ok(format!(". {command}\n{content}[run {id} Done r(0)]\n"))
+            let command: String = row.get(0)?;
+            let content: String = row.get(1)?;
+            Ok(format!(". {command}\n{content}"))
         })
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(sections.len(), 3);
-    assert!(log.contains(&sections.concat()), "{log}");
-    assert!(log.ends_with("Session closed\n"));
+    assert!(log.contains(&sections.join("\n")), "{log}");
+    assert!(
+        !log.contains("[run ") && log.contains("closed on:"),
+        "{log}"
+    );
     assert!(!root.join(".stata").exists());
 
     success(execute(
         root,
         &["--log", "manual.log", "--working-dir", "project"],
-        "display 88888\nexit\n",
+        "display 88888\ndisplay 40 + ///\n 2\nprogram define demo\n display 7\nend\ndemo\nexit\n",
     ));
+    let log = std::fs::read_to_string(project.join("manual.log")).unwrap();
     assert!(
-        std::fs::read_to_string(project.join("manual.log"))
-            .unwrap()
-            .contains("\n88888\n")
+        log.contains(concat!(
+            ". display 88888\n88888\n\n",
+            ". display 40 + ///\n>  2\n42\n\n",
+            ". program define demo\n  1.  display 7\n  2. end\n\n",
+            ". demo\n7\n",
+        )),
+        "{log}"
     );
 }
 
@@ -362,7 +370,7 @@ fn exiting_without_a_command_does_not_record_a_session() {
     assert_eq!(counts, (0, 0));
     let log = std::fs::read_to_string(root.join("empty.log")).unwrap();
     assert!(
-        !log.contains("[run 0") && log.ends_with("Session closed\n"),
+        !log.contains("Stata initialization") && log.contains("closed on:"),
         "{log}"
     );
 }
@@ -419,9 +427,7 @@ fn preparation_failure_is_recorded_alongside_initialization() {
     assert_eq!(recorded, error);
     let log = std::fs::read_to_string(root.join("failure.log")).unwrap();
     assert!(
-        log.contains(&format!(
-            "[run 0 Done r(0)]\n. {code}\n{error}\n[run 1 Fail]"
-        )),
+        log.contains(&format!(". display 123 ///\n>  + 1\n{error}")),
         "{log}"
     );
 }
@@ -538,11 +544,10 @@ fn batch_runs_multiple_files_in_order_and_logs_to_one_session() {
     let mut logs = std::fs::read_dir(root.join(".stata")).unwrap();
     let log = std::fs::read_to_string(logs.next().unwrap().unwrap().path()).unwrap();
     assert!(logs.next().is_none());
-    for (index, command) in commands.iter().enumerate() {
+    for command in &commands {
         assert!(log.contains(&format!("\n. {command}\n")));
-        assert!(log.contains(&format!("[run {} Done r(0)]", index + 1)));
     }
-    assert!(log.ends_with("Session closed\n"));
+    assert!(!log.contains("[run ") && log.contains("closed on:"));
     assert!(!steps.join(".stata").exists());
 }
 
@@ -562,8 +567,11 @@ fn batch_stops_on_failure_and_honors_an_explicit_log() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("459"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("99999"));
     let log = std::fs::read_to_string(root.join("batch.log")).unwrap();
-    assert!(log.contains("[run 1 Fail r(459)]"));
-    assert!(log.ends_with("Session closed\n"));
+    assert!(
+        log.contains(". do \"fail.do\"") && log.contains("r(459);"),
+        "{log}"
+    );
+    assert!(!log.contains("[run ") && log.contains("closed on:"));
     assert!(!root.join(".stata").exists());
     let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
     let runs: u32 = db
@@ -741,7 +749,7 @@ exit 1
         assert_eq!(counts, (0, 0));
         let log = fs::read_to_string(root.join("startup.log")).unwrap();
         assert!(
-            !log.contains("[run 0") && log.ends_with("Session closed\n"),
+            !log.contains("first.do") && !log.contains("second.do") && log.contains("closed on:"),
             "{log}"
         );
     }
@@ -796,6 +804,9 @@ quietly {
             log.contains("Completed first file") && log.contains("--Break--"),
             "{log}"
         );
-        assert!(log.ends_with("Session closed\n"));
+        assert!(
+            log.contains("closed on:") && !log.contains("later.do"),
+            "{log}"
+        );
     }
 }

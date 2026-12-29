@@ -1,27 +1,20 @@
-mod history;
 mod input;
-mod log;
-mod output;
 
 use clap::{Args, ValueEnum};
-use history::History;
 use rustyline::DefaultEditor;
 use stata_bridge::{
-    StataSession, StataTask, StataWorkerConfig,
+    StataWorkerConfig,
     config::StataBridgeConfig,
     discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
+    execution::{ExecutionError, RunLog, RunOptions, RunSession, do_command, read_codeblock},
 };
 use std::{
     env,
-    io::{self, IsTerminal},
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, ExecutionError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Transport {
@@ -73,64 +66,15 @@ fn installation() -> Result<StataInstallation> {
         .ok_or_else(|| "Stata not found. Set STATA_APP_PATH or use stata-cli discovery use.".into())
 }
 
-fn do_command(path: &Path) -> Result<String> {
-    // Stata expands macros inside quoted strings. Only pass literal paths here.
-    let literal = path
-        .to_str()
-        .filter(|value| {
-            !value.is_empty()
-                && !value.contains(['"', '`', '$', '\\'])
-                && !value.chars().any(char::is_control)
-        })
-        .ok_or_else(|| {
-            format!(
-                "Cannot pass do-file path literally to Stata: {}",
-                path.display()
-            )
-        })?;
-    Ok(format!("do \"{literal}\""))
-}
-
-#[derive(Default)]
-struct Active {
-    task: Option<StataTask>,
-    interrupted: bool,
-}
-
-#[derive(Default)]
-struct RunControl {
-    batch: bool,
-    cancelled: AtomicBool,
-    active: Mutex<Active>,
-}
-
-impl RunControl {
-    fn interrupt(&self) {
-        if self.batch {
-            // Latch before waiting on a command submission or interrupt reply.
-            self.cancelled.store(true, Ordering::SeqCst);
-        }
-        let mut current = self.active.lock().unwrap();
-        if let Some(task) = &current.task
-            && task.interrupt().is_ok()
-        {
-            current.interrupted = true;
-        }
-    }
-
-    fn check(&self) -> io::Result<()> {
-        if self.cancelled.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Stata batch cancelled.",
-            ));
-        }
-        Ok(())
+fn default_database_path() -> io::Result<PathBuf> {
+    match env::var_os("STATA_BRIDGE_DATA_PATH").filter(|var| !var.is_empty()) {
+        Some(path) => Ok(std::path::absolute(path)?.join(".stata-bridge/worker.db")),
+        None => Ok(StataBridgeConfig::data_dir()?.join("worker.db")),
     }
 }
 
 pub(super) fn run(args: RunArgs) -> Result<()> {
-    let db = history::default_cli_database_path()?;
+    let db = default_database_path()?;
     if args.db_path {
         println!("{}", db.display());
         return Ok(());
@@ -138,12 +82,16 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     let batch = !args.batch.is_empty();
     let interactive = !batch && io::stdin().is_terminal() && io::stdout().is_terminal();
     let editor = interactive.then(DefaultEditor::new).transpose()?;
-    let control = Arc::new(RunControl {
-        batch,
-        ..RunControl::default()
-    });
-    let handler = Arc::clone(&control);
-    ctrlc::set_handler(move || handler.interrupt())?;
+    let mut options = RunOptions::new(db);
+    let interrupt = options.interrupt_handle();
+    let signal = interrupt.clone();
+    ctrlc::set_handler(move || {
+        if batch {
+            signal.cancel();
+        } else {
+            signal.interrupt();
+        }
+    })?;
     let startup_commands = args
         .setup
         .iter()
@@ -173,27 +121,16 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
     }
     let mut config = StataWorkerConfig::new(worker, stata);
     config.current_dir = Some(working_dir.clone());
-    control.check()?;
-    let mut history = History::open(&db)?;
-    let started = chrono::Local::now();
     if batch || args.log.is_some() {
-        let path = args.log.as_ref().and_then(|path| path.as_deref());
-        history.open_log(path, &working_dir, &started)?;
+        options.log = Some(args.log.flatten().map_or(RunLog::InWorkspace, RunLog::Path));
     }
-    control.check()?;
-    let mut session = StataSession::spawn_journaled(&config, Default::default())?;
-    history.remember_start(
-        &config.installation,
-        session.pid().ok_or("No worker PID")?,
-        started.timestamp_micros(),
-        &working_dir,
-    );
+    let mut session = match RunSession::spawn(&config, options) {
+        Err(_) if interrupt.is_cancelled() => return Err("Stata batch cancelled.".into()),
+        result => result?,
+    };
     let outcome = (|| {
-        history.check_log()?;
-        control.check()?;
         for (path, command) in startup_commands {
-            let rc = run_command(&mut session, &mut history, &control, &command)?;
-            control.check()?;
+            let rc = print_run(&mut session, &command)?;
             if rc != 0 {
                 return Err(format!(
                     "Do-file {} failed with Stata return code {rc}.",
@@ -206,65 +143,27 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
             return Ok(());
         }
         match args.transport {
-            Transport::Stdio => stdio(&mut session, &mut history, &control, editor),
+            Transport::Stdio => stdio(&mut session, editor),
         }
     })();
     let shutdown = session.shutdown();
-    let closed = history.close();
-    outcome?;
-    shutdown?;
-    closed?;
-    control.check()?;
-    Ok(())
-}
-
-fn run_command(
-    session: &mut StataSession,
-    history: &mut History,
-    control: &RunControl,
-    code: &str,
-) -> Result<i32> {
-    control.check()?;
-    let prepared = output::prepare(code);
-    let submitted = {
-        let mut current = control.active.lock().unwrap();
-        control.check()?;
-        history.begin(code, prepared.is_ok(), || {
-            // Recheck after SQLite's writer wait. Cancel before sending any Stata IPC.
-            control.check()?;
-            Ok(prepared.and_then(|(command, source)| {
-                let (task, stream) = output::submit(session, command)?;
-                current.task = Some(task.clone());
-                Ok((task, stream, source))
-            }))
-        })?
-    };
-    history.mirror_start();
-    let outcome = submitted.and_then(|(task, stream, source)| {
-        output::relay(history, code, source.is_some(), task, stream)
-    });
-    let was_interrupted = std::mem::take(&mut *control.active.lock().unwrap()).interrupted;
-    match outcome {
-        Ok(rc) => {
-            history.finish(Some(rc), was_interrupted)?;
-            history.check_log()?;
-            Ok(rc)
-        }
-        Err(err) => {
-            let recorded = history.append("error", &err.to_string());
-            history.finish(None, was_interrupted)?;
-            recorded?;
-            Err(err)
-        }
+    if interrupt.is_cancelled() {
+        return Err("Stata batch cancelled.".into());
     }
+    outcome?;
+    shutdown
 }
 
-fn stdio(
-    session: &mut StataSession,
-    history: &mut History,
-    control: &RunControl,
-    mut editor: Option<DefaultEditor>,
-) -> Result<()> {
+fn print_run(session: &mut RunSession, code: &str) -> Result<i32> {
+    let mut stdout = io::stdout().lock();
+    let receipt = session.run(code, |output| {
+        stdout.write_all(output.text.as_bytes())?;
+        stdout.flush()
+    })?;
+    Ok(receipt.return_code)
+}
+
+fn stdio(session: &mut RunSession, mut editor: Option<DefaultEditor>) -> Result<()> {
     let interactive = editor.is_some();
     let mut failed = false;
     let mut paste = input::Paste::default();
@@ -272,7 +171,7 @@ fn stdio(
         let input = if let Some(editor) = editor.as_mut() {
             paste.read(editor)
         } else {
-            input::read_codeblock(&mut io::stdin().lock())
+            read_codeblock(&mut io::stdin().lock())
         };
         let code = match input {
             Ok(None) => break,
@@ -290,34 +189,10 @@ fn stdio(
         if let Some(editor) = editor.as_mut() {
             editor.add_history_entry(code.as_str())?;
         }
-        failed |= run_command(session, history, control, &code)? != 0;
+        failed |= print_run(session, &code)? != 0;
     }
     if failed && !interactive {
         return Err("At least one Stata command failed.".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interrupt_between_commands_cancels_only_batch_mode() {
-        let batch = RunControl {
-            batch: true,
-            ..RunControl::default()
-        };
-        batch.check().unwrap();
-        batch.interrupt();
-        assert_eq!(
-            batch.check().unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-        assert!(batch.active.lock().unwrap().task.is_none());
-
-        let interactive = RunControl::default();
-        interactive.interrupt();
-        interactive.check().unwrap();
-    }
 }

@@ -1,6 +1,6 @@
-use super::{History, Result};
-use stata_bridge::{StataError, StataOutput, StataSession, StataTask, ipc::MAX_IPC_FRAME_BYTES};
-use std::io::{self, Write};
+use super::{History, Result, RunOutput};
+use crate::{StataError, StataOutput, StataSession, StataTask, ipc::MAX_IPC_FRAME_BYTES};
+use std::io::Write;
 use tempfile::NamedTempFile;
 
 // include runs in the current local macro scope. Retain the private file
@@ -43,16 +43,8 @@ struct Include {
 
 impl Include {
     fn new(code: &str) -> Self {
-        use std::fmt::Write;
-        let mut echo = String::new();
-        let mut state = super::input::BlockState::default();
-        echo.push('\n');
-        for line in code.lines() {
-            let _ = writeln!(echo, "{}{line}", state.prompt());
-            let _ = state.continues(line);
-        }
         Self {
-            echo: Some(echo),
+            echo: Some(format!("\n{}", super::input::command_transcript(code))),
             pending: String::new(),
         }
     }
@@ -89,11 +81,11 @@ pub(super) fn submit(
     command: String,
 ) -> Result<(StataTask, Option<StataOutput>)> {
     if session.supports_journal_streaming() {
-        let (task, output) = session.execute_journaled(command)?;
-        Ok((task, Some(output)))
+        let (task, stream) = session.execute_journaled(command)?;
+        Ok((task, Some(stream)))
     } else if session.supports_streaming() {
-        let (task, output) = session.execute_streaming(command)?;
-        Ok((task, Some(output)))
+        let (task, stream) = session.execute_streaming(command)?;
+        Ok((task, Some(stream)))
     } else {
         Ok((session.execute_async(command)?, None))
     }
@@ -101,18 +93,23 @@ pub(super) fn submit(
 
 pub(super) fn relay(
     history: &mut History,
+    run_id: u64,
     code: &str,
     via_include: bool,
     task: StataTask,
     mut stream: Option<StataOutput>,
+    mut on_output: impl FnMut(RunOutput<'_>) -> std::io::Result<()>,
 ) -> Result<i32> {
-    let mut stdout = io::stdout().lock();
     let mut filter = via_include.then(|| Include::new(code));
     let mut emit = |text: &str| -> Result<()> {
         if !text.is_empty() {
+            let sequence = history.next_sequence();
             history.append("text", text)?;
-            stdout.write_all(text.as_bytes())?;
-            stdout.flush()?;
+            on_output(RunOutput {
+                run_id,
+                sequence,
+                text,
+            })?;
         }
         Ok(())
     };

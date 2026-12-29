@@ -1,11 +1,9 @@
-use super::Result;
 use super::log::SessionLog;
+use super::{Result, RunStatus};
+use crate::discovery::StataInstallation;
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use stata_bridge::config::StataBridgeConfig;
-use stata_bridge::discovery::StataInstallation;
 use std::{
-    env,
     fs::{self, DirBuilder, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -42,30 +40,19 @@ CREATE TABLE outputs (
 ) WITHOUT ROWID;
 ";
 
-pub fn cli_database_path(data_path: &Path) -> PathBuf {
-    data_path.join(".stata-bridge/worker.db")
-}
-
-pub fn default_cli_database_path() -> io::Result<PathBuf> {
-    match env::var_os("STATA_BRIDGE_DATA_PATH").filter(|var| !var.is_empty()) {
-        Some(path) => Ok(cli_database_path(&std::path::absolute(path)?)),
-        None => Ok(StataBridgeConfig::data_dir()?.join("worker.db")),
-    }
-}
-
-pub fn now() -> i64 {
+fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as i64
 }
 
-pub struct History {
+pub(super) struct History {
     db: Connection,
     session: String,
     startup: Option<Startup>,
-    run: i64,
-    sequence: i64,
+    run: u64,
+    sequence: u64,
     log: Option<SessionLog>,
     log_error: Option<io::Error>,
 }
@@ -182,14 +169,6 @@ impl History {
         Ok(())
     }
 
-    fn mirror(&mut self, text: &str, line: bool) {
-        if self.log_error.is_none()
-            && let Some(log) = &mut self.log
-        {
-            self.log_error = log.record(text, line).err();
-        }
-    }
-
     pub fn check_log(&self) -> io::Result<()> {
         match &self.log_error {
             Some(err) => Err(io::Error::new(err.kind(), err.to_string())),
@@ -219,16 +198,19 @@ impl History {
         });
     }
 
-    /// Record the first command and its worker together. A cancellation before
-    /// dispatch rolls back both. The callback can return an execution error as
-    /// its value to commit the command for later failure reporting.
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    /// Commit initialization and the first command in the same transaction.
+    /// A dispatch cancellation rolls back the tentative rows.
     pub fn begin<T>(
         &mut self,
         command: &str,
         prepared: bool,
         submit: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let run = self.run + 1;
+    ) -> Result<(u64, T)> {
+        let run_id = self.run.checked_add(1).ok_or("Stata run ID overflow")?;
         let submitted = now();
         let tx = self
             .db
@@ -249,10 +231,10 @@ impl History {
         }
         tx.execute(
             "INSERT INTO runs(session_id,run_id,command,status,submitted_at,started_at)
-                    VALUES (?1,?2,?3,'Running',?4,?5)",
+             VALUES (?1,?2,?3,'Running',?4,?5)",
             params![
                 self.session,
-                run,
+                run_id,
                 command,
                 submitted,
                 prepared.then_some(now())
@@ -261,18 +243,13 @@ impl History {
         let result = submit()?;
         tx.commit()?;
         self.startup = None;
-        self.run = run;
+        self.run = run_id;
         self.sequence = 0;
-        Ok(result)
+        Ok((run_id, result))
     }
 
-    pub fn mirror_start(&mut self) {
-        if self.log.is_some() {
-            if self.run == 1 {
-                self.mirror_run(0);
-            }
-            self.mirror_run(self.run);
-        }
+    pub fn next_sequence(&self) -> u64 {
+        self.sequence
     }
 
     pub fn append(&mut self, kind: &str, chunk: &str) -> Result<()> {
@@ -292,14 +269,16 @@ impl History {
                 kind,
                 chunk
             ])?;
-        if self.log.is_some() && self.log_error.is_none() {
+        if let Some(log) = &mut self.log
+            && self.log_error.is_none()
+        {
             let content = self.db.query_row(
                 "SELECT content FROM outputs WHERE session_id=? AND run_id=? AND sequence=?",
                 params![self.session, self.run, self.sequence],
                 |row| row.get::<_, String>(0),
             );
             match content {
-                Ok(text) => self.mirror(&text, false),
+                Ok(text) => self.log_error = log.write_output(&text).err(),
                 Err(err) => self.log_error = Some(io::Error::other(err)),
             }
         }
@@ -307,44 +286,30 @@ impl History {
         Ok(())
     }
 
-    pub fn finish(&mut self, rc: Option<i32>, interrupted: bool) -> Result<()> {
+    pub fn finish(&mut self, rc: Option<i32>, interrupted: bool) -> Result<RunStatus> {
         let (status, reason) = match rc {
-            Some(0) => ("Done", None),
-            Some(1) if interrupted => ("Interrupt", None),
-            Some(_) => ("Fail", Some("StataError")),
-            None => ("Fail", Some("BridgeError")),
+            Some(0) => (RunStatus::Done, None),
+            Some(1) if interrupted => (RunStatus::Interrupted, None),
+            Some(_) => (RunStatus::Fail, Some("StataError")),
+            None => (RunStatus::Fail, Some("BridgeError")),
         };
         self.db.execute("UPDATE runs SET status=?,failure_reason=?,return_code=?,finished_at=? WHERE session_id=? AND run_id=?",
-            params![status,reason,rc,now(),self.session,self.run])?;
-        if self.log.is_some() {
-            self.mirror_run(self.run);
-        }
-        Ok(())
+            params![status.database_name(),reason,rc,now(),self.session,self.run])?;
+        Ok(status)
     }
 
-    fn mirror_run(&mut self, run_id: i64) {
+    pub fn mirror_command(&mut self) {
+        let Some(log) = &mut self.log else { return };
         if self.log_error.is_some() {
             return;
         }
-        let run = self.db.query_row(
-            "SELECT command, status, return_code FROM runs WHERE session_id=? AND run_id=?",
-            params![self.session, run_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<i32>>(2)?,
-                ))
-            },
+        let command = self.db.query_row(
+            "SELECT command FROM runs WHERE session_id=? AND run_id=?",
+            params![self.session, self.run],
+            |row| row.get::<_, String>(0),
         );
-        match run {
-            Ok((command, status, _)) if status == "Running" => {
-                self.mirror(&format!(". {command}"), true)
-            }
-            Ok((_, status, Some(code))) => {
-                self.mirror(&format!("[run {run_id} {status} r({code})]"), true)
-            }
-            Ok((_, status, None)) => self.mirror(&format!("[run {run_id} {status}]"), true),
+        match command {
+            Ok(command) => self.log_error = log.write_command(&command).err(),
             Err(err) => self.log_error = Some(io::Error::other(err)),
         }
     }
@@ -394,7 +359,7 @@ mod tests {
     #[test]
     fn new_history_is_private_and_sessions_do_not_collide() {
         let root = tempfile::tempdir().unwrap();
-        let path = cli_database_path(root.path());
+        let path = root.path().join(".stata-bridge/worker.db");
         let mut first = History::open(&path).unwrap();
         let mut second = History::open(&path).unwrap();
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
