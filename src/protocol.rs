@@ -83,6 +83,8 @@ pub struct GraphicsRequest {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GraphicsOperation {
     List {},
+    /// New and replaced live graphs since the last journal checkpoint.
+    Recent {},
     Get {
         name: String,
     },
@@ -105,7 +107,7 @@ pub enum GraphicsOperation {
 impl GraphicsOperation {
     pub(crate) fn handle(&self) -> Option<&NativeGraphHandle> {
         match self {
-            Self::List {} | Self::Get { .. } => None,
+            Self::List {} | Self::Recent {} | Self::Get { .. } => None,
             Self::Inspect { handle }
             | Self::Edit { handle, .. }
             | Self::Serialize { handle }

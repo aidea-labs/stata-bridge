@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::StataError;
 use crate::graphics::{
-    GraphEdit, GraphFormat, GraphProperties, MAX_GRAPH_BYTES, NativeGraphData, NativeGraphHandle,
-    RenderedGraph,
+    GraphBatch, GraphEdit, GraphFormat, GraphProperties, MAX_GRAPH_BYTES, NativeGraphData,
+    NativeGraphHandle, RenderedGraph, StataGraph,
 };
 use crate::protocol::{
     EventKind, GRAPH_CHUNK_BYTES, GRAPHICS_PROTOCOL_VERSION, GraphicsOperation, GraphicsRequest,
@@ -428,6 +428,76 @@ impl StataSession {
         Ok(graphs)
     }
 
+    /// Detach a live graph from its worker. Preview failure does not discard a valid GPH.
+    pub fn capture_graph(&mut self, handle: &NativeGraphHandle) -> Result<StataGraph, StataError> {
+        let bytes = self.serialize_graph(handle)?.bytes;
+        let mut graph =
+            StataGraph::from_bytes(bytes).map_err(|e| StataError::Protocol(e.to_string()))?;
+        graph.name = Some(handle.name().to_owned());
+        match self.inspect_graph(handle) {
+            Ok(properties) => {
+                graph.title = Some(properties.title).filter(|s| !s.is_empty());
+                graph.family = Some(properties.family).filter(|s| !s.is_empty());
+            }
+            Err(StataError::WorkerRejected { code, .. })
+                if matches!(
+                    code.as_str(),
+                    "graph_inspect_failed" | "graph_metadata_failed"
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        match self.render_graph(handle, GraphFormat::Svg) {
+            Ok(svg) => graph
+                .with_svg(svg.bytes)
+                .map_err(|e| StataError::Protocol(e.to_string())),
+            Err(StataError::WorkerRejected { code, .. })
+                if matches!(
+                    code.as_str(),
+                    "graph_render_failed"
+                        | "graph_display_failed"
+                        | "graph_too_large"
+                        | "invalid_graph_data"
+                ) =>
+            {
+                Ok(graph)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn capture_recent_graphs(&mut self) -> GraphBatch {
+        let mut batch = GraphBatch::default();
+        if !self.supports_graphics() {
+            return batch;
+        }
+        let handles = match self.graph_request(GraphicsOperation::Recent {}, GraphReplyKind::List) {
+            Ok((GraphicsResult::List { graphs }, _)) => graphs,
+            // Older graphics v2 workers support explicit capture only.
+            Err(StataError::WorkerRejected { code, .. }) if code == "invalid_graphics_params" => {
+                return batch;
+            }
+            Err(error) => {
+                batch.errors.push(error.to_string());
+                return batch;
+            }
+            _ => unreachable!("graph reply was checked by the reader"),
+        };
+        for handle in handles {
+            match self.capture_graph(&handle) {
+                Ok(graph) => {
+                    if graph.to_svg().is_err() {
+                        batch
+                            .errors
+                            .push(format!("{}: SVG preview unavailable", handle.name()));
+                    }
+                    batch.graphs.push(graph);
+                }
+                Err(error) => batch.errors.push(format!("{}: {error}", handle.name())),
+            }
+        }
+        batch
+    }
+
     /// Obtain a session-scoped handle for a case-sensitive graph name.
     pub fn get_graph(&mut self, name: impl Into<String>) -> Result<NativeGraphHandle, StataError> {
         let (GraphicsResult::Handle { handle }, _) = self.graph_request(
@@ -438,6 +508,65 @@ impl StataSession {
             unreachable!("graph reply was checked by the reader")
         };
         Ok(handle)
+    }
+
+    /// Import a trusted Live GPH into Stata under an unused name. Like graph use,
+    /// this makes the imported graph current and invalidates earlier handles.
+    /// Stata reopens and seeks the input, so only this explicit import needs a
+    /// private temporary GPH. Normal capture and offline export do not.
+    pub fn load_graph(
+        &mut self,
+        graph: &StataGraph,
+        name: &str,
+    ) -> Result<NativeGraphHandle, crate::execution::ExecutionError> {
+        use std::io::Write;
+        if !crate::graphics::valid_name(name) {
+            return Err("Invalid Stata graph name".into());
+        }
+        if self
+            .list_graphs()?
+            .iter()
+            .any(|handle| handle.name() == name)
+        {
+            return Err(format!("A graph named {name} already exists").into());
+        }
+        let mut file = tempfile::Builder::new().suffix(".gph").tempfile()?;
+        file.write_all(graph.to_gph())?;
+        let path = file
+            .path()
+            .to_str()
+            .filter(|path| {
+                !path.contains(['"', '`', '$', '\\']) && !path.chars().any(char::is_control)
+            })
+            .ok_or("Invalid temporary directory for Stata graph import")?;
+        let result = self.execute(format!("quietly graph use \"{path}\", name({name})"))?;
+        if result.return_code != 0 {
+            return Err(format!(
+                "Stata graph use failed (r({})): {}",
+                result.return_code,
+                result.output.trim()
+            )
+            .into());
+        }
+        // Detach the Stata object from the private filename before unlinking it.
+        let result = self.execute(format!(".{name}.filename = \"\""))?;
+        if result.return_code != 0 {
+            return Err("Could not detach the imported graph from its temporary file".into());
+        }
+        self.get_graph(name).map_err(Into::into)
+    }
+
+    /// Drop a live graph after validating that the handle belongs to this generation.
+    pub fn drop_graph(&mut self, handle: &NativeGraphHandle) -> Result<(), StataError> {
+        self.inspect_graph(handle)?;
+        let result = self.execute(format!("graph drop {}", handle.name()))?;
+        if result.return_code != 0 {
+            return Err(StataError::WorkerRejected {
+                code: "graph_drop_failed".into(),
+                message: result.output,
+            });
+        }
+        Ok(())
     }
 
     /// Read supported properties of the existing native graph.

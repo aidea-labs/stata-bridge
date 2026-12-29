@@ -784,3 +784,220 @@ with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PI
         .unwrap();
     assert!(result.success());
 }
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn journal_graphs_outlive_worker_and_export_offline() {
+    use stata_bridge::execution::{RunOptions, RunSession};
+    use stata_bridge::{GraphStore, StataGraph};
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("worker.db");
+    let mut session = RunSession::spawn(&config(directory.path()), RunOptions::new(&db)).unwrap();
+    let id = session.session_id().to_owned();
+    fs::write(
+        directory.path().join("plots.do"),
+        r#"
+scatter price mpg, name(Z) title("价格与油耗")
+scatter weight mpg, name(A) nodraw
+quietly summarize price
+"#,
+    )
+    .unwrap();
+    let mut execute = |command: &str| {
+        let mut output = String::new();
+        let receipt = session
+            .run(command, |chunk| {
+                output.push_str(chunk.text);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(receipt.return_code, 0, "{command}: {output}");
+        output.trim().to_owned()
+    };
+    execute("sysuse auto, clear");
+    execute("scatter mpg price");
+    execute("summarize price");
+    execute("scatter price weight");
+    execute("do plots.do");
+    assert_eq!(execute("display r(N)"), "74");
+    assert_eq!(execute("quietly graph describe"), "");
+    assert_eq!(execute("display r(fn)"), "A");
+    execute("capture confirm variable no_such_variable");
+    assert_eq!(execute("display _rc"), "111");
+    execute(r#"gr_edit .title.text = {"Updated"}"#);
+    execute("display 42");
+    let rows = session.graphs().list(&id, None).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.run_id, r.sequence, r.name.as_deref().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            (2, 1, "Graph"),
+            (4, 1, "Graph"),
+            (5, 1, "Z"),
+            (5, 2, "A"),
+            (11, 1, "A")
+        ]
+    );
+    assert_eq!(rows[4].title.as_deref(), Some("Updated"));
+    assert_eq!(rows[2].submitted_command, "do plots.do");
+    assert_eq!(rows[2].title.as_deref(), Some("价格与油耗"));
+    assert_eq!(rows[2].family.as_deref(), Some("twoway"));
+    assert!(
+        rows[2]
+            .graph_command
+            .as_ref()
+            .unwrap()
+            .contains("scatter price mpg")
+    );
+    assert!(rows.iter().all(|r| r.has_preview));
+    let failed = session
+        .run("scatter price mpg, name(last)\nerror 459", |_| Ok(()))
+        .unwrap();
+    assert_eq!(failed.return_code, 459);
+    let saved = session.graphs().list(&id, Some(failed.run_id)).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name.as_deref(), Some("last"));
+    session.shutdown().unwrap();
+    drop(session);
+    let store = GraphStore::open(&db).unwrap();
+    assert_eq!(store.list(&id, Some(5)).unwrap(), rows[2..4]);
+    let first = store.get(&rows[0].graph_id).unwrap();
+    let second = store.get(&rows[1].graph_id).unwrap();
+    assert_ne!(first.to_gph(), second.to_gph());
+    let graph = store.get(&rows[2].graph_id).unwrap();
+    verify_svg(graph.to_svg().unwrap());
+    let png = graph.to_png(800).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 800);
+    let pdf = graph.to_pdf().unwrap();
+    assert!(pdf.starts_with(b"%PDF-") && pdf.trim_ascii_end().ends_with(b"%%EOF"));
+    let path = directory.path().join("export.gph");
+    graph.save(&path).unwrap();
+    assert_eq!(
+        StataGraph::from_file(&path).unwrap().to_gph(),
+        graph.to_gph()
+    );
+    let mut live =
+        StataSession::spawn(&config(directory.path()), StataSessionConfig::default()).unwrap();
+    let handle = live.load_graph(&graph, "restored").unwrap();
+    assert!(live.load_graph(&graph, "restored").is_err());
+    let restored = live.capture_graph(&handle).unwrap();
+    assert_eq!(restored.title, graph.title);
+    live.drop_graph(&handle).unwrap();
+    assert!(live.list_graphs().unwrap().is_empty());
+    live.shutdown().unwrap();
+    let native = StataGraph::from_file(&path)
+        .unwrap()
+        .render_with_stata(&config(directory.path()), GraphFormat::Pdf)
+        .unwrap();
+    assert!(native.bytes.starts_with(b"%PDF-"));
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn journal_preserves_captured_errors_and_replacement_order() {
+    use stata_bridge::execution::{RunOptions, RunSession};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::write(root.join("replace.do"), "scatter price mpg, name(c)\nscatter mpg price, name(b, replace)\nscatter weight mpg, name(a, replace)\nquietly summarize price\ncapture confirm variable xyz\n").unwrap();
+    let mut session =
+        RunSession::spawn(&config(root), RunOptions::new(root.join("worker.db"))).unwrap();
+    let mut execute = |command: &str| {
+        let mut output = String::new();
+        let receipt = session
+            .run(command, |chunk| {
+                output.push_str(chunk.text);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(receipt.return_code, 0, "{command}: {output}");
+        output.trim().to_owned()
+    };
+    execute("sysuse auto, clear");
+    execute("scatter price mpg, name(a)");
+    execute("scatter price mpg, name(b)");
+    execute("include replace.do");
+    assert_eq!(execute("display _rc \" \" r(N)"), "111 74");
+    execute("program define drawfail\nscatter price mpg, name(d)\nerror 459\nend");
+    execute("capture noisily drawfail");
+    assert_eq!(execute("display _rc"), "459");
+    let rows = session
+        .graphs()
+        .list(session.session_id(), Some(4))
+        .unwrap();
+    let names: Vec<_> = rows
+        .iter()
+        .map(|row| row.name.as_deref().unwrap())
+        .collect();
+    assert_eq!(names, ["c", "b", "a"]);
+    session.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn output_failure_does_not_transfer_graphs_to_the_next_command() {
+    use stata_bridge::execution::{RunOptions, RunSession};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::write(
+        root.join("draw.do"),
+        "display 1\nscatter price mpg, name(First)\ndisplay 2\n",
+    )
+    .unwrap();
+    let mut session =
+        RunSession::spawn(&config(root), RunOptions::new(root.join("worker.db"))).unwrap();
+    session.run("sysuse auto, clear", |_| Ok(())).unwrap();
+    let mut calls = 0;
+    let error = session
+        .run("do draw.do", |_| {
+            calls += 1;
+            Err(std::io::Error::other("output closed"))
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "output closed");
+    assert_eq!(calls, 1);
+    session.run("display 42", |_| Ok(())).unwrap();
+    let rows = session.graphs().list(session.session_id(), None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name.as_deref(), Some("First"));
+    assert_eq!(rows[0].run_id, 2);
+    session.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires a licensed Stata installation"]
+fn oversized_graph_does_not_discard_the_other_graph_or_return_code() {
+    use stata_bridge::execution::{RunOptions, RunSession, RunStatus};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let path = root.join("worker.db");
+    let mut session = RunSession::spawn(&config(root), RunOptions::new(&path)).unwrap();
+    let code = r#"set graphics off
+set obs 1200000
+generate double x = mod(_n, 999) / 7
+generate double y = mod(_n*137, 991) / 13
+scatter y x in 1/10, name(small) nodraw
+scatter y x, name(big) nodraw
+display "Finished""#;
+    let receipt = session.run(code, |_| Ok(())).unwrap();
+    assert_eq!(receipt.status, RunStatus::Done);
+    assert_eq!(receipt.return_code, 0);
+    session.run("display 42", |_| Ok(())).unwrap();
+    let rows = session.graphs().list(session.session_id(), None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name.as_deref(), Some("small"));
+    assert_eq!(rows[0].run_id, 1);
+    session.shutdown().unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let rc: i32 = db
+        .query_row(
+            "SELECT return_code FROM runs WHERE run_id=1 AND status='Done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rc, 0);
+    let messages: i32 = db.query_row("SELECT count(*) FROM outputs WHERE run_id=1 AND kind='graph_error' AND content LIKE '%big%graph_too_large%'", [], |r|r.get(0)).unwrap();
+    assert_eq!(messages, 1);
+}

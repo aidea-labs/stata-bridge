@@ -25,8 +25,8 @@ pub mod graphics;
 
 pub use error::StataError;
 pub use graphics::{
-    GraphEdit, GraphFormat, GraphProperties, MarkerColor, NativeGraphData, NativeGraphHandle,
-    RenderedGraph,
+    GraphEdit, GraphFormat, GraphProperties, GraphRecord, GraphStore, MarkerColor, NativeGraphData,
+    NativeGraphHandle, RenderedGraph, StataGraph,
 };
 pub use protocol::OutputChunk;
 pub use runtime::StataResult;

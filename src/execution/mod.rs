@@ -5,7 +5,7 @@ mod input;
 mod log;
 mod output;
 
-use crate::{StataSession, StataSessionConfig, StataTask, StataWorkerConfig};
+use crate::{GraphStore, StataSession, StataSessionConfig, StataTask, StataWorkerConfig};
 use chrono::Local;
 use history::History;
 use std::{
@@ -214,6 +214,11 @@ impl RunSession {
         self.history.session_id()
     }
 
+    /// Query archived graphs by session and run, including after shutdown.
+    pub fn graphs(&self) -> &GraphStore {
+        &self.history.store
+    }
+
     /// Obtain a handle for interrupting this session's active command.
     pub fn interrupt_handle(&self) -> RunInterrupt {
         self.interrupt.clone()
@@ -259,23 +264,28 @@ impl RunSession {
         });
         let interrupted = std::mem::take(&mut *self.interrupt.0.active.lock().unwrap()).interrupted;
         let finish = || -> Result<RunReceipt> {
-            match outcome {
-                Ok(return_code) => {
-                    let status = self.history.finish(Some(return_code), interrupted)?;
-                    self.history.check_log()?;
-                    Ok(RunReceipt {
-                        run_id,
-                        status,
-                        return_code,
-                    })
-                }
-                Err(err) => {
-                    let recorded = self.history.append("error", &err.to_string());
-                    self.history.finish(None, interrupted)?;
+            let (return_code, sink_error) = match outcome {
+                Ok(completed) => completed,
+                Err(error) => {
+                    let recorded = self.history.append("error", &error.to_string());
+                    self.history.finish(None, interrupted, Default::default())?;
                     recorded?;
-                    Err(err)
+                    return Err(error);
                 }
+            };
+            let graphs = session.capture_recent_graphs();
+            let status = self
+                .history
+                .finish(Some(return_code), interrupted, graphs)?;
+            if let Some(error) = sink_error {
+                return Err(error.into());
             }
+            self.history.check_log()?;
+            Ok(RunReceipt {
+                run_id,
+                status,
+                return_code,
+            })
         };
         finish().map_err(|source| RunFailure { run_id, source }.into())
     }
