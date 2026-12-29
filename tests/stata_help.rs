@@ -206,3 +206,20 @@ fn help_keeps_cli_help_available() {
     assert!(text(fixture.run(&["help"])).contains("Usage:"));
     assert!(text(fixture.run(&["help", "--help"])).contains("--grep"));
 }
+
+#[test]
+fn an_sdk_caller_can_look_up_help_without_the_cli() {
+    use stata_bridge::help::{HelpCatalog, HelpError};
+
+    let fixture = sample();
+    let catalog = HelpCatalog::from_ado_paths([fixture.root().join("ado/base")]);
+    assert_eq!(
+        catalog.lookup("adj").unwrap(),
+        catalog.lookup("adjust_test").unwrap()
+    );
+    assert!(catalog.lookup("adj").unwrap().contains("show diagnostics"));
+    let err = catalog.lookup("adjsut_test").unwrap_err();
+    assert!(
+        matches!(err, HelpError::NotFound { suggestions, .. } if suggestions == ["adjust_test"])
+    );
+}

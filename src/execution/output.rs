@@ -1,9 +1,6 @@
-use super::{Active, History, Result};
-use stata_bridge::{StataError, StataSession, StataTask, ipc::MAX_IPC_FRAME_BYTES};
-use std::{
-    io::{self, Write},
-    sync::Mutex,
-};
+use super::{Active, History, Result, RunOutput};
+use crate::{StataError, StataSession, StataTask, ipc::MAX_IPC_FRAME_BYTES};
+use std::{io::Write, sync::Mutex};
 use tempfile::NamedTempFile;
 
 // include runs in the current local macro scope. Retain the private file
@@ -83,7 +80,9 @@ pub(super) fn execute(
     session: &mut StataSession,
     history: &mut History,
     active: &Mutex<Active>,
+    run_id: u64,
     code: &str,
+    mut on_output: impl FnMut(RunOutput<'_>) -> std::io::Result<()>,
 ) -> Result<i32> {
     let (command, source) = prepare(code)?;
     let (task, mut stream) = {
@@ -100,13 +99,16 @@ pub(super) fn execute(
         current.task = Some(submitted.0.clone());
         submitted
     };
-    let mut stdout = io::stdout().lock();
     let mut filter = source.as_ref().map(|_| Include::new(code));
     let mut emit = |text: &str| -> Result<()> {
         if !text.is_empty() {
+            let sequence = history.next_sequence();
             history.append("text", text)?;
-            stdout.write_all(text.as_bytes())?;
-            stdout.flush()?;
+            on_output(RunOutput {
+                run_id,
+                sequence,
+                text,
+            })?;
         }
         Ok(())
     };

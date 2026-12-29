@@ -1,15 +1,13 @@
-use super::Result;
 use super::log::SessionLog;
+use super::{Result, RunStatus};
+use crate::discovery::StataInstallation;
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use stata_bridge::config::StataBridgeConfig;
-use stata_bridge::discovery::StataInstallation;
 use std::{
-    env,
     fs::{self, DirBuilder, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -42,29 +40,18 @@ CREATE TABLE outputs (
 ) WITHOUT ROWID;
 ";
 
-pub fn cli_database_path(data_path: &Path) -> PathBuf {
-    data_path.join(".stata-bridge/worker.db")
-}
-
-pub fn default_cli_database_path() -> io::Result<PathBuf> {
-    match env::var_os("STATA_BRIDGE_DATA_PATH").filter(|var| !var.is_empty()) {
-        Some(path) => Ok(cli_database_path(&std::path::absolute(path)?)),
-        None => Ok(StataBridgeConfig::data_dir()?.join("worker.db")),
-    }
-}
-
-pub fn now() -> i64 {
+fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as i64
 }
 
-pub struct History {
+pub(super) struct History {
     db: Connection,
     session: String,
-    run: i64,
-    sequence: i64,
+    run: u64,
+    sequence: u64,
     log: Option<SessionLog>,
     log_error: Option<io::Error>,
 }
@@ -201,16 +188,25 @@ impl History {
         Ok(())
     }
 
-    pub fn begin(&mut self, command: &str) -> Result<()> {
-        self.run += 1;
-        self.sequence = 0;
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    pub fn begin(&mut self, command: &str) -> Result<u64> {
+        let run_id = self.run.checked_add(1).ok_or("Stata run ID overflow")?;
         self.db.execute(
             "INSERT INTO runs(session_id,run_id,command,status,submitted_at,started_at)
                     VALUES (?1,?2,?3,'Running',?4,?4)",
-            params![self.session, self.run, command, now()],
+            params![self.session, run_id, command, now()],
         )?;
+        self.run = run_id;
+        self.sequence = 0;
         self.mirror_command();
-        Ok(())
+        Ok(run_id)
+    }
+
+    pub fn next_sequence(&self) -> u64 {
+        self.sequence
     }
 
     pub fn append(&mut self, kind: &str, chunk: &str) -> Result<()> {
@@ -247,16 +243,16 @@ impl History {
         Ok(())
     }
 
-    pub fn finish(&mut self, rc: Option<i32>, interrupted: bool) -> Result<()> {
+    pub fn finish(&mut self, rc: Option<i32>, interrupted: bool) -> Result<RunStatus> {
         let (status, reason) = match rc {
-            Some(0) => ("Done", None),
-            Some(1) if interrupted => ("Interrupt", None),
-            Some(_) => ("Fail", Some("StataError")),
-            None => ("Fail", Some("BridgeError")),
+            Some(0) => (RunStatus::Done, None),
+            Some(1) if interrupted => (RunStatus::Interrupted, None),
+            Some(_) => (RunStatus::Fail, Some("StataError")),
+            None => (RunStatus::Fail, Some("BridgeError")),
         };
         self.db.execute("UPDATE runs SET status=?,failure_reason=?,return_code=?,finished_at=? WHERE session_id=? AND run_id=?",
-            params![status,reason,rc,now(),self.session,self.run])?;
-        Ok(())
+            params![status.database_name(),reason,rc,now(),self.session,self.run])?;
+        Ok(status)
     }
 
     fn mirror_command(&mut self) {
@@ -318,7 +314,7 @@ mod tests {
     #[test]
     fn new_history_is_private_and_sessions_do_not_collide() {
         let root = tempfile::tempdir().unwrap();
-        let path = cli_database_path(root.path());
+        let path = root.path().join(".stata-bridge/worker.db");
         let mut first = History::open(&path).unwrap();
         let mut second = History::open(&path).unwrap();
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
