@@ -1,5 +1,13 @@
 //! Fileless access to editable native Stata graphs and their rendered previews.
 
+mod graph;
+mod render;
+pub(crate) mod store;
+
+pub use graph::StataGraph;
+pub use store::{GraphRecord, GraphStore};
+
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -9,6 +17,13 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::StataRuntime;
+
+/// Captures and diagnostics for exactly one numbered execution.
+#[derive(Default)]
+pub(crate) struct GraphBatch {
+    pub graphs: Vec<StataGraph>,
+    pub errors: Vec<String>,
+}
 
 /// Maximum decoded size of a single native graph or preview.
 pub const MAX_GRAPH_BYTES: usize = 16 * 1024 * 1024;
@@ -143,16 +158,20 @@ impl GraphFailure {
 }
 
 #[doc(hidden)]
-pub struct GraphStore {
+pub struct WorkerGraphics {
     session_id: String,
     generation: u64,
+    revisions: HashMap<String, String>,
+    tracking: bool,
 }
 
-impl GraphStore {
+impl WorkerGraphics {
     pub fn new(session_id: [u8; 16]) -> Self {
         Self {
             session_id: format!("{:032x}", u128::from_be_bytes(session_id)),
             generation: 0,
+            revisions: HashMap::new(),
+            tracking: false,
         }
     }
 
@@ -161,6 +180,14 @@ impl GraphStore {
             .generation
             .checked_add(1)
             .expect("graph generation exhausted");
+    }
+
+    /// Track drawing order separately from the persistent graph directory.
+    ///
+    /// # Safety
+    /// Invoke only on the runtime's owning thread.
+    pub unsafe fn begin_run(&mut self, runtime: &mut StataRuntime) {
+        self.tracking = run(runtime, "quietly _gr_list on", "graph_list_failed").is_ok();
     }
 
     /// Reject invalid values before entering Stata or admitting a task.
@@ -204,14 +231,45 @@ impl GraphStore {
     /// # Safety
     /// Invoke only on the runtime's owning thread.
     pub unsafe fn run(
-        &self,
+        &mut self,
+        runtime: &mut StataRuntime,
+        operation: crate::protocol::GraphicsOperation,
+    ) -> Result<crate::protocol::GraphicsOutput, GraphFailure> {
+        Self::validate(&operation)?;
+
+        // _return hold protects r(), but Stata keeps the last captured error
+        // separately in _rc. Restore it even when a native export fails.
+        let previous = format!("__sb_rc_{}", &self.session_id[..16]);
+        run(
+            runtime,
+            &format!("local {previous} = _rc"),
+            "graph_state_error",
+        )?;
+        let result = self.perform(runtime, operation);
+        let restore = run(
+            runtime,
+            &format!("capture error `{previous}'"),
+            "graph_state_error",
+        );
+        run(runtime, &format!("local {previous}"), "graph_state_error")?;
+        restore?;
+        result
+    }
+
+    fn perform(
+        &mut self,
         runtime: &mut StataRuntime,
         operation: crate::protocol::GraphicsOperation,
     ) -> Result<crate::protocol::GraphicsOutput, GraphFailure> {
         use crate::protocol::{GraphicsOperation as Op, GraphicsOutput as Out};
-
-        Self::validate(&operation)?;
-
+        let current = if matches!(operation, Op::Serialize { .. } | Op::Render { .. }) {
+            let name = class_values(runtime, "`._Gr_Global.current_graph_resync'")?;
+            Some(name).filter(|name| {
+                valid_name(name) && operation.handle().is_some_and(|h| h.name() != name)
+            })
+        } else {
+            None
+        };
         let hold = format!("__sb_returns_{}", std::process::id());
         run(
             runtime,
@@ -219,6 +277,11 @@ impl GraphStore {
             "graph_state_error",
         )?;
         let result = (|| {
+            if matches!(operation, Op::Recent {}) {
+                return Ok(Out::List {
+                    graphs: self.recent(runtime)?,
+                });
+            }
             if let Some(handle) = operation.handle()
                 && (handle.session_id != self.session_id || handle.generation != self.generation)
             {
@@ -342,15 +405,76 @@ impl GraphStore {
                     }
                     Ok(Out::Bytes(bytes))
                 }
-                Op::List {} => unreachable!(),
+                Op::List {} | Op::Recent {} => unreachable!(),
             }
         })();
+        let restored = current.map(|name| {
+            run(
+                runtime,
+                &format!("quietly graph display {name}"),
+                "graph_state_error",
+            )
+        });
         run(
             runtime,
             &format!("_return restore {hold}"),
             "graph_state_error",
         )?;
+        restored.transpose()?;
         result
+    }
+
+    // The graph directory keeps the original slot when a name is reused.
+    // Prefer the draw order from this run, then append nodraw objects.
+    fn recent(
+        &mut self,
+        runtime: &mut StataRuntime,
+    ) -> Result<Vec<NativeGraphHandle>, GraphFailure> {
+        let mut latest = HashMap::new();
+        let mut graphs = Vec::new();
+        let mut order = String::new();
+        if std::mem::take(&mut self.tracking) {
+            let drawn = run(runtime, "quietly _gr_list list", "graph_list_failed")
+                .and_then(|_| macro_bytes(runtime, "st_global(\"r(_grlist)\")"));
+            run(runtime, "quietly _gr_list off", "graph_state_error")?;
+            order = drawn?;
+        }
+        let names = class_values(runtime, "`._Gr_Global.graphlist'")?;
+        let names: Vec<_> = names
+            .split_whitespace()
+            .filter(|name| valid_name(name))
+            .collect();
+        // Query a bounded batch per pipe, including Stata's edit-log length.
+        // A gr_edit changes that log without replacing the graph object.
+        for batch in names.chunks(64) {
+            let fields = batch
+                .iter()
+                .map(|name| format!("`.{name}.objkey':`.{name}.__LOG.arrnels'"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let revisions = class_values(runtime, &fields)?;
+            let mut revisions = revisions.split_whitespace();
+            for &name in batch {
+                let revision = revisions.next().ok_or_else(|| {
+                    GraphFailure::new("graph_metadata_failed", "Incomplete graph revision list")
+                })?;
+                if revision.starts_with(':') {
+                    continue;
+                }
+                if self.revisions.get(name).is_none_or(|last| last != revision) {
+                    graphs.push(self.handle(name));
+                }
+                latest.insert(name.to_owned(), revision.to_owned());
+            }
+        }
+        self.revisions = latest;
+        let positions: HashMap<_, _> = order
+            .split_whitespace()
+            .enumerate()
+            .map(|(position, name)| (name, position))
+            .collect();
+        graphs.sort_by_key(|graph| positions.get(graph.name()).copied().unwrap_or(usize::MAX));
+        Ok(graphs)
     }
 
     fn handle(&self, name: &str) -> NativeGraphHandle {
@@ -360,6 +484,18 @@ impl GraphStore {
             session_id: self.session_id.clone(),
         }
     }
+}
+
+fn class_values(runtime: &mut StataRuntime, fields: &str) -> Result<String, GraphFailure> {
+    let local = format!("__sb_field_{}", std::process::id());
+    run(
+        runtime,
+        &format!("local {local} \"{fields}\""),
+        "graph_metadata_failed",
+    )?;
+    let result = macro_bytes(runtime, &format!("st_local(\"{local}\")"));
+    run(runtime, &format!("local {local}"), "graph_state_error")?;
+    result
 }
 
 fn serialize_live_graph(
@@ -405,7 +541,7 @@ fn serialize_live_graph(
     result
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name.chars().all(|ch| {
@@ -441,7 +577,7 @@ fn run(
     command: &str,
     code: &'static str,
 ) -> Result<String, GraphFailure> {
-    // Only GraphStore's owning-thread operations call this.
+    // Only WorkerGraphics' owning-thread operations call this.
     let result = unsafe { runtime.execute(command) }
         .map_err(|error| GraphFailure::new(code, error.to_string()))?;
     if result.return_code != 0 {

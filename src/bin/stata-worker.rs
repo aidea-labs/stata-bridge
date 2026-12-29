@@ -9,7 +9,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery, StataEdition, StataInstallation};
-use stata_bridge::graphics::{GraphFailure, GraphStore};
+use stata_bridge::graphics::{GraphFailure, WorkerGraphics};
 use stata_bridge::ipc::read_message;
 use stata_bridge::protocol::*;
 use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
@@ -202,7 +202,7 @@ fn control(
                         continue;
                     }
                 };
-                if let Err(failure) = GraphStore::validate(&request.operation) {
+                if let Err(failure) = WorkerGraphics::validate(&request.operation) {
                     connection.respond(id, graph_error(failure));
                     continue;
                 }
@@ -406,7 +406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
 
-    let mut graphs = GraphStore::new(session_id);
+    let mut graphs = WorkerGraphics::new(session_id);
     for task in commands {
         let result = match task.operation {
             Operation::Execute {
@@ -415,6 +415,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 streaming,
             } => {
                 graphs.invalidate();
+                if journal && graphics {
+                    unsafe { graphs.begin_run(&mut runtime) };
+                }
                 let on_start = || {
                     connection.event(EventKind::TaskStarted { task_id: id });
                     Ok(())
