@@ -109,6 +109,8 @@ enum BlockStatus {
     Skipped,
     /// Execution was interrupted.
     Interrupt,
+    /// The worker did not confirm the outcome. Check the session before retrying.
+    Unknown,
 }
 
 impl From<RunStatus> for BlockStatus {
@@ -148,6 +150,12 @@ struct RunRecord {
     status: BlockStatus,
     /// Stata return code, or null if no return code is available.
     return_code: Option<i32>,
+    /// False if SQLite could not confirm this record. Omitted on normal runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_saved: Option<bool>,
+    /// A recording problem or uncertain outcome that requires attention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
     /// Captured text output, possibly truncated.
     output: String,
     /// If true, use export_as_log to retrieve the full output.
@@ -197,7 +205,13 @@ impl RunRecord {
             text.push('\n');
         }
         if self.output_truncated {
-            text.push_str("[Output truncated. Use export_as_log to retrieve the full output.]\n");
+            if self.history_saved == Some(false) {
+                text.push_str("[Output truncated.]\n");
+            } else {
+                text.push_str(
+                    "[Output truncated. Use export_as_log to retrieve the full output.]\n",
+                );
+            }
         }
         if let Some(error) = &self.error {
             text.push_str(error);
@@ -210,6 +224,10 @@ impl RunRecord {
             } else if !text.trim_end().ends_with(message.trim_end()) {
                 text.push_str(&message);
             }
+        }
+        if let Some(warning) = &self.warning {
+            text.push_str(warning);
+            text.push('\n');
         }
         text
     }
@@ -282,6 +300,8 @@ fn run_batch(
     mut submitted: SubmittedBatch,
 ) -> Result<RunResult, ExecutionError> {
     let mut runs = Vec::with_capacity(codeblocks.len());
+    let mut history_failed = false;
+    let mut tail_warning: Option<String> = None;
     let mut failed = false;
     let mut output_budget = MAX_RUN_OUTPUT_BYTES;
     for (run_id, command) in (submitted.first..).zip(codeblocks) {
@@ -295,11 +315,17 @@ fn run_batch(
                 command,
                 status: BlockStatus::Skipped,
                 return_code: None,
+                history_saved: tail_warning.as_ref().map(|_| false),
+                warning: tail_warning.clone(),
                 output: String::new(),
                 output_truncated: false,
                 graphs: Vec::new(),
                 graph_errors: Vec::new(),
-                error: Some("Skipped after an earlier block failed or was interrupted.".into()),
+                error: Some(if history_failed {
+                    "Skipped because history recording failed.".into()
+                } else {
+                    "Skipped after an earlier block failed or was interrupted.".into()
+                }),
             });
             continue;
         }
@@ -318,6 +344,7 @@ fn run_batch(
             }
             Ok(())
         });
+        let mut warning = None;
         let (status, return_code, error) = match outcome {
             Ok(receipt) => {
                 failed = receipt.status != RunStatus::Done;
@@ -325,8 +352,32 @@ fn run_batch(
             }
             Err(err) => {
                 failed = true;
-                if err.is::<RunFailure>() {
-                    (BlockStatus::Fail, None, Some(err.to_string()))
+                if let Some(failure) = err.downcast_ref::<RunFailure>() {
+                    let (status, code) = match failure.receipt {
+                        Some(receipt) => (receipt.status.into(), Some(receipt.return_code)),
+                        None => (BlockStatus::Unknown, None),
+                    };
+                    if !failure.history_saved {
+                        history_failed = true;
+                        let mut message = format!(
+                            "History recording failed for run {run_id}: {err}. Exports may be incomplete. Do not retry the command automatically."
+                        );
+                        if let Err(skip_error) = submitted.history_failed(run_id) {
+                            let detail =
+                                format!("Skipped statuses could not be saved: {skip_error}.");
+                            message.push(' ');
+                            message.push_str(&detail);
+                            tail_warning = Some(detail);
+                        }
+                        warning = Some(message);
+                        (status, code, None)
+                    } else {
+                        if code.is_none() {
+                            warning =
+                                Some("Stata outcome unknown. Do not retry automatically.".into());
+                        }
+                        (status, code, Some(err.to_string()))
+                    }
                 } else {
                     let reason = if submitted.interrupt.is_cancelled() {
                         "Cancelled"
@@ -343,6 +394,8 @@ fn run_batch(
             command,
             status,
             return_code,
+            history_saved: history_failed.then_some(false),
+            warning,
             output,
             output_truncated,
             graphs: Vec::new(),
@@ -350,7 +403,9 @@ fn run_batch(
             error,
         });
     }
-    submitted.complete();
+    if !history_failed {
+        submitted.complete();
+    }
     Ok(RunResult {
         session_id: session.session_id().to_owned(),
         runs,
@@ -602,8 +657,9 @@ impl StataMcp {
     ///
     /// Returns Stata commands and text output, available PNG graph previews, and structured
     /// records with the session ID, run IDs, statuses, return codes, and output.
-    /// Check each block's status before continuing. If the output is truncated, use
-    /// export_as_log to retrieve the full log.
+    /// Check status and warnings before continuing. A history write failure does not undo
+    /// Stata commands. Do not retry automatically. Use export_as_log for truncated output
+    /// only when history was saved.
     ///
     /// Example: {"codeblocks":["sysuse auto, clear","regress mpg price","scatter mpg price"]}
     /// Keep each multiline command in a single string, including the entire loop body.

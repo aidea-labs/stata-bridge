@@ -34,6 +34,9 @@ type Result<T> = std::result::Result<T, ExecutionError>;
 #[derive(Debug)]
 pub struct RunFailure {
     pub run_id: u64,
+    // The worker may have returned a definitive result before SQLite failed.
+    pub(crate) receipt: Option<RunReceipt>,
+    pub(crate) history_saved: bool,
     source: ExecutionError,
 }
 
@@ -58,6 +61,14 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    fn from_return_code(code: i32, interrupted: bool) -> Self {
+        match code {
+            0 => Self::Done,
+            1 if interrupted => Self::Interrupted,
+            _ => Self::Fail,
+        }
+    }
+
     fn database_name(self) -> &'static str {
         match self {
             Self::Done => "Done",
@@ -336,32 +347,49 @@ impl RunSession {
         if let Some(batch) = batch {
             interrupted |= std::mem::take(&mut *batch.0.active.lock().unwrap()).interrupted;
         }
-        let finish = || -> Result<RunReceipt> {
-            let (return_code, sink_error) = match outcome {
-                Ok(completed) => completed,
-                Err(error) => {
-                    let recorded = self.history.append("error", &error.to_string());
-                    self.history
-                        .finish(None, interrupted, Default::default(), submitted_batch)?;
-                    recorded?;
-                    return Err(error);
-                }
-            };
-            let graphs = session.capture_recent_graphs();
-            let status =
-                self.history
-                    .finish(Some(return_code), interrupted, graphs, submitted_batch)?;
-            if let Some(error) = sink_error {
-                return Err(error.into());
-            }
-            self.history.check_log()?;
-            Ok(RunReceipt {
+        let failure = |source, receipt, history_saved| -> ExecutionError {
+            RunFailure {
                 run_id,
-                status,
-                return_code,
-            })
+                receipt,
+                history_saved,
+                source,
+            }
+            .into()
         };
-        finish().map_err(|source| RunFailure { run_id, source }.into())
+        let output::RelayResult {
+            return_code,
+            sink_error,
+            history_error,
+        } = match outcome {
+            Ok(completed) => completed,
+            Err(error) => {
+                let recorded = self.history.append("error", &error.to_string());
+                self.history
+                    .finish(None, interrupted, Default::default(), submitted_batch)
+                    .map_err(|err| failure(err, None, false))?;
+                recorded.map_err(|err| failure(err, None, false))?;
+                return Err(failure(error, None, true));
+            }
+        };
+        let receipt = RunReceipt {
+            run_id,
+            status: RunStatus::from_return_code(return_code, interrupted),
+            return_code,
+        };
+        let graphs = session.capture_recent_graphs();
+        self.history
+            .finish(Some(return_code), interrupted, graphs, submitted_batch)
+            .map_err(|err| failure(err, Some(receipt), false))?;
+        if let Some(error) = history_error {
+            return Err(failure(error, Some(receipt), false));
+        }
+        if let Some(error) = sink_error {
+            return Err(failure(error.into(), Some(receipt), true));
+        }
+        self.history
+            .check_log()
+            .map_err(|err| failure(err.into(), Some(receipt), true))?;
+        Ok(receipt)
     }
 
     /// Shut down and reap Stata, close the history, and flush the optional log.

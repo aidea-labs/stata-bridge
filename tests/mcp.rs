@@ -296,6 +296,203 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
     .await?
 }
 
+#[tokio::test]
+async fn history_write_failure_preserves_the_worker_result()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A protocol v1 worker lets CI exercise real MCP and SQLite without a Stata license.
+    let home = tempfile::tempdir()?;
+    let binary = home.path().join("stata-mcp");
+    fs::copy(env!("CARGO_BIN_EXE_stata-mcp"), &binary)?;
+    let worker = home.path().join("stata-worker");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+printf '{"kind":"event","message":{"version":1,"event":"ready","data":{"pid":%s}}}\n' "$$"
+id=0
+while IFS= read -r request; do
+    id=$((id+1))
+    printf '%s\n' "$request" >> received
+    rc=0
+    case "$request" in
+        *'"method":"shutdown"'*)
+            printf '{"kind":"response","message":{"version":1,"id":%s,"type":"shutdown_accepted"}}\n' "$id"
+            exit 0 ;;
+        *no_receipt*)
+            printf '{"kind":"response","message":{"version":1,"id":%s,"type":"error","data":{"code":"no_result","message":"missing result"}}}\n' "$id"
+            continue ;;
+        *'display missing'*) rc=111 ;;
+    esac
+    printf '{"kind":"response","message":{"version":1,"id":%s,"type":"execution","data":{"task_id":%s,"return_code":%s,"output":"42\\n"}}}\n' "$id" "$id" "$rc"
+done
+"#,
+    )?;
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+    let mut server = isolated_binary(home.path(), binary.to_str().unwrap())
+        .env("STATA_APP_PATH", mock_installation(home.path()))
+        .spawn()?;
+    timeout(Duration::from_secs(15), async {
+        let client = ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap())).await?;
+        let run = |blocks: &[&str]| {
+            client.call_tool(
+                CallToolRequestParams::new("run")
+                    .with_arguments(serde_json::from_value(json!({"codeblocks":blocks})).unwrap()),
+            )
+        };
+        let initial = run(&["display 1"]).await?.structured_content.unwrap();
+        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        db.execute_batch(
+            "CREATE TRIGGER reject_finish BEFORE UPDATE OF status ON runs
+            WHEN NEW.status IN ('Done','Fail') OR (NEW.run_id=5 AND NEW.status='Skipped')
+            BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )?;
+        for (command, status, rc, id) in [
+            ("display 42", "Done", 0, 2),
+            ("display missing", "Fail", 111, 4),
+        ] {
+            let reply = run(&[command, "never_execute"]).await?;
+            let runs = &reply.structured_content.as_ref().unwrap()["runs"];
+            assert_eq!(runs[0]["status"], status);
+            assert_eq!(runs[0]["return_code"], rc);
+            assert_eq!(runs[0]["output"], "42\n");
+            assert_eq!(runs[0]["history_saved"], false);
+            let warning = runs[0]["warning"].as_str().unwrap();
+            assert!(warning.contains("Do not retry") && warning.contains("test write failure"));
+            assert!(reply.content[0].as_text().unwrap().text.contains(warning));
+            assert_eq!(runs[1]["status"], "Skipped");
+            assert_eq!(runs[1]["run_id"], id + 1);
+            if id == 4 {
+                assert_eq!(runs[1]["history_saved"], false);
+                assert!(runs[1]["warning"].is_string());
+            }
+        }
+        db.execute_batch(
+            "DROP TRIGGER reject_finish;
+             CREATE TRIGGER reject_output BEFORE INSERT ON outputs
+             WHEN NEW.kind='text' AND NEW.run_id=6
+             BEGIN SELECT RAISE(ABORT, 'output write failure'); END;",
+        )?;
+        let response = run(&["display 42", "never_execute"])
+            .await?
+            .structured_content
+            .unwrap();
+        let runs = &response["runs"];
+        assert_eq!(runs[0]["status"], "Done");
+        assert_eq!(runs[0]["return_code"], 0);
+        assert_eq!(runs[0]["output"], "42\n");
+        assert_eq!(runs[0]["history_saved"], false);
+        assert!(
+            runs[0]["warning"]
+                .as_str()
+                .unwrap()
+                .contains("output write failure")
+        );
+        assert_eq!(runs[1]["status"], "Skipped");
+        db.execute_batch("DROP TRIGGER reject_output")?;
+        let next = run(&["display 8"]).await?.structured_content.unwrap();
+        assert_eq!(next["session_id"], initial["session_id"]);
+        assert_eq!(next["runs"][0]["run_id"], 8);
+        assert_eq!(next["runs"][0]["status"], "Done");
+        assert!(next["runs"][0].get("warning").is_none());
+        assert!(next["runs"][0].get("history_saved").is_none());
+        for name in ["export_as_log", "export_to_dofile"] {
+            let path = client
+                .call_tool(CallToolRequestParams::new(name))
+                .await?
+                .into_typed::<PathBuf>()?;
+            let text = fs::read_to_string(path)?;
+            assert!(
+                text.contains("Incomplete history") && text.contains("run 2"),
+                "{text}"
+            );
+            assert!(text.contains("display 8"));
+        }
+        let states = db
+            .prepare("SELECT status FROM runs WHERE run_id>0 ORDER BY run_id")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            states,
+            [
+                "Done", "Running", "Skipped", "Running", "Pending", "Done", "Skipped", "Done"
+            ]
+        );
+        let unknown = run(&["no_receipt", "never_execute"])
+            .await?
+            .structured_content
+            .unwrap();
+        let block = &unknown["runs"][0];
+        assert_eq!(block["status"], "Unknown");
+        assert!(block["return_code"].is_null());
+        assert!(block["warning"].as_str().unwrap().contains("Do not retry"));
+        assert_eq!(unknown["runs"][1]["status"], "Skipped");
+        assert!(!fs::read_to_string(home.path().join("received"))?.contains("never_execute"));
+        client.cancel().await?;
+        assert!(server.wait().await?.success());
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires a licensed Stata installation"]
+async fn failed_history_commit_does_not_repeat_a_stata_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let mut server = isolated(home.path())
+        .env(
+            "STATA_APP_PATH",
+            std::env::var_os("STATA_APP_PATH")
+                .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into()),
+        )
+        .spawn()?;
+    timeout(Duration::from_secs(30), async {
+        let client = ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap())).await?;
+        let run = |blocks: &[&str]| {
+            client.call_tool(
+                CallToolRequestParams::new("run")
+                    .with_arguments(serde_json::from_value(json!({"codeblocks": blocks})).unwrap()),
+            )
+        };
+        let setup = run(&["set obs 1", "generate price = 10"])
+            .await?
+            .structured_content
+            .unwrap();
+        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        db.execute_batch(
+            "CREATE TRIGGER reject_done BEFORE UPDATE OF status ON runs
+             WHEN NEW.run_id=3 AND NEW.status='Done'
+             BEGIN SELECT RAISE(ABORT, 'cannot record result'); END;",
+        )?;
+        let reply = run(&["replace price = price * 2", "replace price = 99"]).await?;
+        let runs = &reply.structured_content.unwrap()["runs"];
+        assert_eq!(runs[0]["status"], "Done");
+        assert_eq!(runs[0]["return_code"], 0);
+        assert_eq!(runs[0]["history_saved"], false);
+        assert!(
+            runs[0]["warning"]
+                .as_str()
+                .unwrap()
+                .contains("Do not retry")
+        );
+        assert_eq!(runs[1]["status"], "Skipped");
+        db.execute_batch("DROP TRIGGER reject_done")?;
+        let next = run(&["display price[1]"])
+            .await?
+            .structured_content
+            .unwrap();
+        assert_eq!(next["session_id"], setup["session_id"]);
+        assert_eq!(next["runs"][0]["run_id"], 5);
+        assert_eq!(next["runs"][0]["output"].as_str().unwrap().trim(), "20");
+        client.cancel().await?;
+        assert!(server.wait().await?.success());
+        Ok(())
+    })
+    .await?
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "requires a licensed Stata installation"]

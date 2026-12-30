@@ -6,10 +6,10 @@ use chrono::{DateTime, Local};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
-    io,
+    io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -56,6 +56,7 @@ pub(super) struct History {
     database: PathBuf,
     session: String,
     startup: Option<Arc<Startup>>,
+    first_incomplete: Arc<OnceLock<u64>>,
     run: u64,
     sequence: u64,
     log: Option<SessionLog>,
@@ -68,6 +69,7 @@ pub struct RunHistory {
     database: PathBuf,
     session_id: String,
     startup: Option<Arc<Startup>>,
+    first_incomplete: Arc<OnceLock<u64>>,
 }
 
 /// One contiguous range reserved before any command in an MCP call executes.
@@ -76,7 +78,7 @@ pub(crate) struct SubmittedBatch {
     pub first: u64,
     pub interrupt: RunInterrupt,
     last: u64,
-    settled: bool,
+    cancel_on_drop: bool,
 }
 
 impl SubmittedBatch {
@@ -99,19 +101,32 @@ impl SubmittedBatch {
 
     pub fn skip_pending(&mut self, reason: &str) -> Result<()> {
         self.skip_pending_in(&self.history.writer()?, None, reason)?;
-        self.settled = true;
+        self.cancel_on_drop = false;
+        Ok(())
+    }
+
+    // Never turn an uncertain execution into a cancellation. Only the untouched
+    // tail can be marked Skipped, independently of the failed final transaction.
+    pub fn history_failed(&mut self, run_id: u64) -> Result<()> {
+        self.cancel_on_drop = false;
+        // SQLite itself may be unavailable. Warn later exports from this session
+        // without mistaking genuinely active requests for missing history.
+        self.history.first_incomplete.get_or_init(|| run_id);
+        if run_id < self.last {
+            self.skip_pending_in(&self.history.writer()?, None, "HistoryWriteFailed")?;
+        }
         Ok(())
     }
 
     pub fn complete(&mut self) {
-        self.settled = true;
+        self.cancel_on_drop = false;
     }
 }
 
 impl Drop for SubmittedBatch {
     fn drop(&mut self) {
         // A queued request can be cancelled before it acquires the worker.
-        if !self.settled {
+        if self.cancel_on_drop {
             let _ = self.skip_pending("Cancelled");
         }
     }
@@ -164,7 +179,7 @@ impl RunHistory {
             interrupt,
             first,
             last,
-            settled: false,
+            cancel_on_drop: true,
         })
     }
 
@@ -209,18 +224,27 @@ impl RunHistory {
         if !commands.exists(params![self.session_id, include_skipped])? {
             return Err(empty.into());
         }
+        let warning = self.first_incomplete.get().map(|id| {
+            format!("* WARNING: Incomplete history. Recording failed at run {id}. Check commands and output before replay.\n")
+        });
         format.write_new(
             requested.as_deref(),
             &workspace.join(default_dir),
-            |file, path| {
+            |mut file, path| {
                 let mut runs = commands.query(params![self.session_id, include_skipped])?;
                 if matches!(format, ExportFormat::DoFile) {
+                    if let Some(message) = &warning {
+                        file.write_all(message.as_bytes())?;
+                    }
                     return write_dofile(file, runs);
                 }
                 let started = DateTime::from_timestamp_micros(started)
                     .ok_or("Invalid session start time")?
                     .with_timezone(&Local);
                 let mut log = SessionLog::start(file, path.to_owned(), &started, &self.session_id)?;
+                if let Some(message) = &warning {
+                    log.write_output(message)?;
+                }
                 let mut outputs = tx.prepare(
                     "SELECT content FROM outputs WHERE session_id=? AND run_id=?
                      AND kind IN ('text','error') ORDER BY sequence",
@@ -371,6 +395,7 @@ impl History {
             database: fs::canonicalize(path)?,
             session: format!("{:032x}", u128::from_be_bytes(nonce)),
             startup: None,
+            first_incomplete: Arc::default(),
             run: 0,
             sequence: 0,
             log: None,
@@ -426,6 +451,7 @@ impl History {
             database: self.database.clone(),
             session_id: self.session.clone(),
             startup: self.startup.clone(),
+            first_incomplete: self.first_incomplete.clone(),
         }
     }
 
@@ -523,11 +549,13 @@ impl History {
         mut batch: GraphBatch,
         submitted: Option<&SubmittedBatch>,
     ) -> Result<RunStatus> {
-        let (status, reason) = match rc {
-            Some(0) => (RunStatus::Done, None),
-            Some(1) if interrupted => (RunStatus::Interrupted, None),
-            Some(_) => (RunStatus::Fail, Some("StataError")),
-            None => (RunStatus::Fail, Some("BridgeError")),
+        let status = rc.map_or(RunStatus::Fail, |code| {
+            RunStatus::from_return_code(code, interrupted)
+        });
+        let reason = match (status, rc) {
+            (RunStatus::Fail, Some(_)) => Some("StataError"),
+            (RunStatus::Fail, None) => Some("BridgeError"),
+            _ => None,
         };
         // Finish compression before taking the SQLite writer lock.
         let previews = batch
@@ -570,8 +598,13 @@ impl History {
                 ],
             )?;
         }
-        tx.execute("UPDATE runs SET status=?,failure_reason=?,return_code=?,finished_at=? WHERE session_id=? AND run_id=?",
-            params![status.database_name(),reason,rc,now(),self.session,self.run])?;
+        let updated = tx.execute(
+            "UPDATE runs SET status=?,failure_reason=?,return_code=?,finished_at=? WHERE session_id=? AND run_id=?",
+            params![status.database_name(), reason, rc, now(), self.session, self.run],
+        )?;
+        if updated != 1 {
+            return Err("Failed to finalize the Stata history record".into());
+        }
         // Publish the terminal status and the skipped tail together. Queued
         // requests for the same session own separate ranges and stay pending.
         if let Some(submitted) = submitted
