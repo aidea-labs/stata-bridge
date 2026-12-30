@@ -54,21 +54,24 @@ fn run_wait(blocks: usize) -> Duration {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunArgs {
-    /// Complete Stata commands or multiline blocks, executed in array order.
+    /// Non-empty array of complete Stata commands or multiline code blocks.
+    /// Each string is one execution unit; keep loops and other multiline constructs together.
+    /// Blocks execute in array order. Empty or whitespace-only strings are invalid.
     codeblocks: Vec<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct HelpArgs {
-    /// A Stata command, abbreviation, or help topic.
+    /// Stata command name, recognized abbreviation, or help topic, such as "regress".
     command: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ExportArgs {
-    /// Defaults to .statamcp/do-files/YYYY-MM-DD_HH-MM-SS.do for do-files
-    /// or .statamcp/stata-logs/YYYY-MM-DD_HH-MM-SS.log for logs under the working directory.
+    /// Optional absolute destination path or a path relative to the session's original
+    /// working directory. Must name a new file; existing files are not overwritten.
+    /// Omit or use null for the tool's timestamped default destination.
     path: Option<PathBuf>,
 }
 
@@ -81,10 +84,13 @@ struct SnapshotArgs {
 
 #[derive(Serialize, schemars::JsonSchema)]
 enum BlockStatus {
+    /// Executed successfully.
     Done,
+    /// Execution failed.
     Fail,
     /// Submitted but never executed.
     Skipped,
+    /// Execution was interrupted.
     Interrupt,
 }
 
@@ -100,12 +106,17 @@ impl From<RunStatus> for BlockStatus {
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct RunGraph {
+    /// Identifier of the archived graph.
     graph_id: String,
+    /// Graph sequence number within the run.
     sequence: u64,
+    /// Stata graph name, if available.
     name: Option<String>,
+    /// Graph title, if available.
     title: Option<String>,
     /// Zero-based index in the MCP content array. Null if the preview was unavailable.
     content_index: Option<usize>,
+    /// Reason a PNG preview could not be returned, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     preview_error: Option<String>,
 }
@@ -114,23 +125,32 @@ struct RunGraph {
 struct RunRecord {
     /// Assigned to every submitted block, including skipped commands.
     run_id: u64,
+    /// Original Stata code block.
     command: String,
+    /// Execution status for this block.
     status: BlockStatus,
+    /// Stata return code, or null if no return code is available.
     return_code: Option<i32>,
+    /// Captured text output, possibly truncated.
     output: String,
-    /// The terminal output is preserved in SQLite when this preview is clipped.
+    /// If true, use export_as_log to retrieve the full output.
     output_truncated: bool,
+    /// Graphs captured for this block, omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     graphs: Vec<RunGraph>,
+    /// Graph capture errors, omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     graph_errors: Vec<String>,
+    /// Diagnostic for a failed or skipped block, if available.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct RunResult {
+    /// Identifier of the live Stata session.
     session_id: String,
+    /// Execution records in submission order.
     runs: Vec<RunRecord>,
 }
 
@@ -160,7 +180,7 @@ impl RunRecord {
             text.push('\n');
         }
         if self.output_truncated {
-            text.push_str("[Output truncated. Full output is available in SQLite.]\n");
+            text.push_str("[Output truncated. Use export_as_log to retrieve the full output.]\n");
         }
         if let Some(error) = &self.error {
             text.push_str(error);
@@ -229,7 +249,7 @@ fn png_preview(
     graph_id: &str,
     remaining: &mut usize,
 ) -> Result<ContentBlock, ExecutionError> {
-    const LIMIT: &str = "PNG omitted because the response image limit was reached. The graph is archived in SQLite.";
+    const LIMIT: &str = "PNG preview omitted because the response reached its image size limit.";
     if *remaining == 0 {
         return Err(LIMIT.into());
     }
@@ -522,10 +542,22 @@ impl StataMcp {
 
 #[tool_router]
 impl StataMcp {
-    #[tool(
-        description = "Run Stata code blocks in order in a persistent session. Return run IDs, text output and PNG previews of graphs created or edited by each block. Every submitted block gets a run ID. Stop at the first failure and mark the remaining blocks Skipped.",
-        output_schema = rmcp::handler::server::tool::schema_for_output::<RunResult>()
-    )]
+    /// Execute Stata code blocks in order in the same live Stata session.
+    ///
+    /// Use this tool for any Stata command available in the session. You can run do-files,
+    /// load and transform data, perform statistical analyses, and create graphs.
+    /// The dataset and session state persist across calls. Each submitted block gets a run ID.
+    /// A failure or interruption stops the batch. Remaining blocks are marked Skipped.
+    ///
+    /// Returns Stata commands and text output, available PNG graph previews, and structured
+    /// records with the session ID, run IDs, statuses, return codes, and output.
+    /// Check each block's status before continuing. If the output is truncated, use
+    /// export_as_log to retrieve the full log.
+    ///
+    /// Example: {"codeblocks":["sysuse auto, clear","regress mpg price","scatter mpg price"]}
+    /// Keep each multiline command in a single string, including the entire loop body.
+    /// Example: {"codeblocks":["sysuse auto, clear","foreach v of varlist mpg price {\n    summarize `v'\n}"]}
+    #[tool(output_schema = rmcp::handler::server::tool::schema_for_output::<RunResult>())]
     async fn run(
         &self,
         Parameters(RunArgs { codeblocks }): Parameters<RunArgs>,
@@ -577,7 +609,16 @@ impl StataMcp {
         Ok(Json(summary))
     }
 
-    #[tool(description = "Read local Stata help for a command or topic as plain text.")]
+    /// Look up a Stata command or help topic.
+    ///
+    /// Use this tool when trying a new or unfamiliar command, or when a command fails.
+    /// Check the syntax, options, and usage before running the command.
+    /// Accepts command names, recognized abbreviations, and help topics.
+    ///
+    /// Returns plain-text help or a diagnostic if the topic cannot be found.
+    ///
+    /// Example: {"command":"regress"}
+    #[tool]
     async fn help(
         &self,
         Parameters(HelpArgs { command }): Parameters<HelpArgs>,
@@ -596,9 +637,19 @@ impl StataMcp {
         .await
     }
 
-    #[tool(
-        description = "Export this session's finished code blocks in submission order to a new Stata do-file. Failed, interrupted and skipped blocks are commented out. Defaults to .statamcp/do-files/YYYY-MM-DD_HH-MM-SS.do in the starting directory. Returns the absolute path."
-    )]
+    /// Export this session's finished code blocks to a new Stata do-file (.do).
+    ///
+    /// Use this tool to preserve the analysis commands for later replay. Successful
+    /// blocks are written in submission order; failed, interrupted, and skipped
+    /// blocks are retained as comments, so they are not executed during replay.
+    /// This exports history; it does not execute the file or save the live dataset.
+    ///
+    /// By default the file is written to .statamcp/do-files/YYYY-MM-DD_HH-MM-SS.do
+    /// under the session's original working directory. Existing files are not overwritten.
+    /// Returns the absolute path to the new file.
+    ///
+    /// Example: {"path":"analysis.do"}; omit path to use the default.
+    #[tool]
     async fn export_to_dofile(
         &self,
         Parameters(ExportArgs { path }): Parameters<ExportArgs>,
@@ -606,9 +657,18 @@ impl StataMcp {
         self.export_history(ExportFormat::DoFile, path).await
     }
 
-    #[tool(
-        description = "Export this session's finished Stata commands and full text output, including errors and interruptions, to a new log. Defaults to .statamcp/stata-logs/YYYY-MM-DD_HH-MM-SS.log in the starting directory. Returns the absolute path."
-    )]
+    /// Export this session's finished commands and full text output to a new Stata log (.log).
+    ///
+    /// Use this tool to preserve a complete textual record of attempted commands, including
+    /// errors and interruptions, or retrieve output that was truncated in a run response.
+    /// Skipped commands are excluded. Graph image files and live dataset state are not exported.
+    ///
+    /// By default the file is written to .statamcp/stata-logs/YYYY-MM-DD_HH-MM-SS.log
+    /// under the session's original working directory. Existing files are not overwritten.
+    /// Returns the absolute path to the new file.
+    ///
+    /// Example: {"path":"analysis.log"}; omit path to use the default.
+    #[tool]
     async fn export_as_log(
         &self,
         Parameters(ExportArgs { path }): Parameters<ExportArgs>,
