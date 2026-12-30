@@ -1,4 +1,7 @@
+mod http;
+
 use std::{
+    borrow::Cow,
     env, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -23,8 +26,8 @@ use rmcp::{
     handler::server::wrapper::Parameters,
     model::{
         CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock, CreateTaskResult,
-        GetTaskParams, GetTaskResult, Icon, Implementation, JsonObject, ServerCapabilities,
-        ServerConfig, UpdateTaskParams,
+        GetTaskParams, GetTaskResult, Icon, Implementation, JsonObject, ProtocolVersion,
+        ServerCapabilities, ServerConfig, UpdateTaskParams,
     },
     schemars,
     service::RequestContext,
@@ -35,14 +38,28 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-#[derive(Clone)]
+/// Transport for the MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Transport {
+    Stdio,
+    Http,
+}
+
 struct StataMcp {
+    worker: WorkerState,
+    tasks: TaskManager,
+    transport: Transport,
+}
+
+// Only the handler owns the task manager. In-flight work shares the worker
+// state, so closing an HTTP session can interrupt it even during a long run.
+#[derive(Clone)]
+struct WorkerState {
     installation: StataInstallation,
     session: Arc<Mutex<Option<RunSession>>>,
     admission: Arc<Mutex<()>>,
     history: Arc<OnceLock<RunHistory>>,
     interrupt: RunInterrupt,
-    tasks: TaskManager,
 }
 
 const HELP_WAIT: Duration = Duration::from_secs(10);
@@ -155,7 +172,7 @@ struct RunResult {
 }
 
 const MAX_RUN_OUTPUT_BYTES: usize = 64 * 1024;
-// Leave room for the structured result and Stata transcript on the stdio transport.
+// Leave room for the structured result and Stata transcript in the MCP response.
 const MAX_IMAGE_DATA_BYTES: usize = 8 * 1024 * 1024;
 const PNG_WIDTH: u32 = 1200;
 
@@ -360,7 +377,7 @@ async fn wait_or_defer(
     // TODO: Push completion via notifications/tasks once rmcp supports task IDs
     // in subscriptions/listen. Keep tasks/get for clients that poll.
     // rmcp's default five-minute TTL would expire long Stata computations.
-    // These tasks live until this stdio session disconnects.
+    // These tasks live until this MCP session disconnects.
     let task = tasks.spawn(TaskOptions::new().with_ttl_ms(None), move |task| {
         Box::pin(async move {
             tokio::select! {
@@ -386,15 +403,18 @@ async fn wait_or_defer(
 
 // Internal functions, not MCP tools.
 impl StataMcp {
-    fn new() -> io::Result<Self> {
-        Ok(Self {
-            installation: Self::select_stata()?,
-            session: Arc::default(),
-            admission: Arc::default(),
-            history: Arc::default(),
-            interrupt: RunInterrupt::default(),
+    fn new(installation: StataInstallation, transport: Transport) -> Self {
+        Self {
+            worker: WorkerState {
+                installation,
+                session: Arc::default(),
+                admission: Arc::default(),
+                history: Arc::default(),
+                interrupt: RunInterrupt::default(),
+            },
             tasks: TaskManager::new(),
-        })
+            transport,
+        }
     }
 
     fn select_stata() -> io::Result<StataInstallation> {
@@ -448,6 +468,22 @@ impl StataMcp {
         Ok(selected)
     }
 
+    fn task_manager(&self, context: &RequestContext<RoleServer>) -> Option<&TaskManager> {
+        context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks())
+            .then_some(&self.tasks)
+    }
+}
+
+impl Drop for StataMcp {
+    fn drop(&mut self) {
+        self.worker.interrupt.cancel();
+        self.tasks.shutdown();
+    }
+}
+
+impl WorkerState {
     fn start_worker(&self) -> Result<RunSession, ExecutionError> {
         let executable = env::current_exe()
             .map_err(|e| StataError::WorkerStart(e.into()))?
@@ -479,7 +515,6 @@ impl StataMcp {
 
     async fn finish_worker(&self) -> Result<(), ExecutionError> {
         self.interrupt.cancel();
-        self.tasks.shutdown();
         let session = self.session.lock().await.take();
         if let Some(mut session) = session {
             session.shutdown()?;
@@ -508,13 +543,6 @@ impl StataMcp {
         .map_err(|err| err.to_string())?
         .map(Json)
         .map_err(|err| err.to_string())
-    }
-
-    fn task_manager(&self, context: &RequestContext<RoleServer>) -> Option<&TaskManager> {
-        context
-            .client_capabilities()
-            .is_some_and(|caps| caps.supports_tasks())
-            .then_some(&self.tasks)
     }
 
     async fn with_session<T: Send + 'static>(
@@ -567,7 +595,7 @@ impl StataMcp {
             return Err("Provide at least one code block, and leave no block empty.".into());
         }
         let wait = run_wait(codeblocks.len());
-        let mcp = self.clone();
+        let mcp = self.worker.clone();
         let batch = RunInterrupt::default();
         Ok(wait_or_defer(
             self.task_manager(&context),
@@ -602,7 +630,10 @@ impl StataMcp {
     // #[tool(description = "Return observation and variable counts for the current Stata dataset.")]
     #[allow(dead_code)]
     async fn inspect_data(&self) -> Result<Json<JsonObject>, String> {
-        let (observations, variables) = self.with_session(RunSession::dataset_dimensions).await?;
+        let (observations, variables) = self
+            .worker
+            .with_session(RunSession::dataset_dimensions)
+            .await?;
         let mut summary = JsonObject::new();
         summary.insert("observations".into(), observations.into());
         summary.insert("variables".into(), variables.into());
@@ -624,7 +655,7 @@ impl StataMcp {
         Parameters(HelpArgs { command }): Parameters<HelpArgs>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResponse {
-        let installation = self.installation.clone();
+        let installation = self.worker.installation.clone();
         wait_or_defer(self.task_manager(&context), HELP_WAIT, None, async move {
             let text = tokio::task::spawn_blocking(move || {
                 HelpCatalog::from_installation(&installation).lookup(&command)
@@ -654,7 +685,7 @@ impl StataMcp {
         &self,
         Parameters(ExportArgs { path }): Parameters<ExportArgs>,
     ) -> Result<Json<PathBuf>, String> {
-        self.export_history(ExportFormat::DoFile, path).await
+        self.worker.export_history(ExportFormat::DoFile, path).await
     }
 
     /// Export this session's finished commands and full text output to a new Stata log (.log).
@@ -673,7 +704,7 @@ impl StataMcp {
         &self,
         Parameters(ExportArgs { path }): Parameters<ExportArgs>,
     ) -> Result<Json<PathBuf>, String> {
-        self.export_history(ExportFormat::Log, path).await
+        self.worker.export_history(ExportFormat::Log, path).await
     }
 
     // Register only once worker snapshot saving is implemented.
@@ -701,6 +732,20 @@ impl StataMcp {
 
 #[tool_handler]
 impl ServerHandler for StataMcp {
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        match self.transport {
+            Transport::Stdio => Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS),
+            // HTTP needs Mcp-Session-Id so successive runs use the same dataset.
+            Transport::Http => Cow::Owned(
+                ProtocolVersion::KNOWN_VERSIONS
+                    .iter()
+                    .filter(|version| version.has_initialize())
+                    .cloned()
+                    .collect(),
+            ),
+        }
+    }
+
     async fn get_task(
         &self,
         request: GetTaskParams,
@@ -750,15 +795,26 @@ impl ServerHandler for StataMcp {
 }
 
 /// Run the Stata MCP server on this process's standard streams until disconnect.
+pub fn run_stdio() -> Result<(), ExecutionError> {
+    run(Transport::Stdio)
+}
+
+/// Start the requested transport with one Stata installation selected at startup.
 #[tokio::main(flavor = "current_thread")]
-pub async fn run_stdio() -> Result<(), ExecutionError> {
-    // stdout is reserved for MCP messages. Send diagnostics to stderr.
-    let mcp = StataMcp::new()?;
-    let server = mcp.clone().serve(stdio()).await?;
-    let result = server.waiting().await;
-    mcp.finish_worker().await?;
-    result?;
-    Ok(())
+pub async fn run(transport: Transport) -> Result<(), ExecutionError> {
+    let installation = StataMcp::select_stata()?;
+    match transport {
+        Transport::Stdio => {
+            let mcp = StataMcp::new(installation, transport);
+            let worker = mcp.worker.clone();
+            let server = mcp.serve(stdio()).await?;
+            let result = server.waiting().await;
+            worker.finish_worker().await?;
+            result?;
+            Ok(())
+        }
+        Transport::Http => http::serve(installation).await,
+    }
 }
 
 #[cfg(test)]

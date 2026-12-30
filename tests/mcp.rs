@@ -10,7 +10,11 @@ use serde_json::json;
 use tokio::{process::Command, time::timeout};
 
 fn isolated(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stata-mcp"));
+    isolated_binary(home, env!("CARGO_BIN_EXE_stata-mcp"))
+}
+
+fn isolated_binary(home: &Path, executable: &str) -> Command {
+    let mut command = Command::new(executable);
     command
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
@@ -20,6 +24,54 @@ fn isolated(home: &Path) -> Command {
         .stdout(Stdio::piped())
         .kill_on_drop(true);
     command
+}
+
+#[tokio::test]
+async fn cli_mcp_server_accepts_default_and_explicit_stdio()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let app = mock_installation(home.path());
+    let cli = || {
+        let mut command = isolated_binary(home.path(), env!("CARGO_BIN_EXE_stata-cli"));
+        command.arg("mcp-server").env("STATA_APP_PATH", &app);
+        command
+    };
+    for args in [&[][..], &["-t", "stdio"], &["--transport", "stdio"]] {
+        let mut server = cli().args(args).spawn()?;
+        timeout(Duration::from_secs(10), async {
+            let client =
+                ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap()))
+                    .await?;
+            let peer = client.peer_info().unwrap();
+            assert_eq!(peer.server_info.as_ref().unwrap().name, "stata-mcp");
+            assert!(
+                client
+                    .list_all_tools()
+                    .await?
+                    .iter()
+                    .any(|tool| tool.name == "run")
+            );
+            client.cancel().await?;
+            assert!(server.wait().await?.success());
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await??;
+    }
+    for flag in ["-t", "--transport"] {
+        // A missing installation should fail after parsing, before binding a port.
+        let http = cli()
+            .args([flag, "http"])
+            .env("STATA_APP_PATH", home.path().join("missing"))
+            .output()
+            .await?;
+        assert_eq!(http.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&http.stderr).contains("STATA_APP_PATH"));
+    }
+    let invalid = cli().args(["-t", "sse"]).output().await?;
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert!(!home.path().join(".statamcp/worker.db").exists());
+    Ok(())
 }
 
 // Discovery only: these files must never be loaded into a worker.

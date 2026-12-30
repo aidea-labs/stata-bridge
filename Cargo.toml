@@ -7,6 +7,7 @@ license = "AGPL-3.0-only"
 default-run = "stata-cli"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 clap = { version = "4.6.10", features = ["derive"] }
@@ -19,7 +20,7 @@ libc = "0.2"
 libloading = "0.9.1"
 regex = "1"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
-rmcp = { version = "3.17.0", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustyline = { version = "17", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -28,7 +29,7 @@ sha2 = "0.11.3"
 strsim = "0.11"
 svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
 tempfile = "3.27.0"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 toml = "1.2.3"
 unicode-width = "0.2"
 whoami = "2.1.3"
