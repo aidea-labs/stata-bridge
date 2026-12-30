@@ -75,8 +75,13 @@ printf '%s\n' '{"kind":"response","message":{"version":1,"id":3,"type":"shutdown
         }
     );
     assert!(!session.interrupt_handle().interrupt());
+    let history = session.history();
     session.shutdown().unwrap();
     assert!(session.run("display 0", |_| Ok(())).is_err());
+    drop(session);
+    let exported = history.export_as_log("snapshots/result.log").unwrap();
+    assert_eq!(exported, root.join("snapshots/result.log"));
+    assert!(history.export_as_log(&exported).is_err());
 
     let db = Connection::open(path).unwrap();
     let mut statement = db
@@ -104,4 +109,23 @@ printf '%s\n' '{"kind":"response","message":{"version":1,"id":3,"type":"shutdown
     assert!(closed);
     let log = fs::read_to_string(root.join("results.log")).unwrap();
     assert!(log.contains(". display 42\n42\n\n. display missing\nnot found\nr(111);\n"));
+    let saved = fs::read_to_string(exported).unwrap();
+    assert_eq!(saved.matches("opened on:").count(), 1);
+    assert!(saved.contains(&format!("name:  stata_bridge_{session_id}")));
+    fn body(log: &str) -> &str {
+        log.split_once("\n\n")
+            .unwrap()
+            .1
+            .rsplit_once("\n\n      name:")
+            .unwrap()
+            .0
+    }
+    assert_eq!(body(&saved), body(&log));
+    let dofile = history.export_to_dofile("snapshots/analysis.do").unwrap();
+    assert_eq!(dofile, root.join("snapshots/analysis.do"));
+    assert!(history.export_to_dofile(&dofile).is_err());
+    assert_eq!(
+        fs::read_to_string(dofile).unwrap(),
+        "display 42\n\n/* Error r(111)\n* The following command failed.\ndisplay missing\n*/\n"
+    );
 }

@@ -1,4 +1,4 @@
-use super::{History, Result, RunOutput};
+use super::{ExecutionError, History, Result, RunOutput};
 use crate::{StataError, StataOutput, StataSession, StataTask, ipc::MAX_IPC_FRAME_BYTES};
 use std::io::Write;
 use tempfile::NamedTempFile;
@@ -91,6 +91,12 @@ pub(super) fn submit(
     }
 }
 
+pub(super) struct RelayResult {
+    pub return_code: i32,
+    pub sink_error: Option<std::io::Error>,
+    pub history_error: Option<ExecutionError>,
+}
+
 pub(super) fn relay(
     history: &mut History,
     run_id: u64,
@@ -99,15 +105,18 @@ pub(super) fn relay(
     task: StataTask,
     mut stream: Option<StataOutput>,
     mut on_output: impl FnMut(RunOutput<'_>) -> std::io::Result<()>,
-) -> Result<(i32, Option<std::io::Error>)> {
-    // A failed consumer must not abandon a running task. Keep draining and
-    // journaling through its terminal response before reporting the error.
+) -> Result<RelayResult> {
+    // A failed output consumer must not hide the worker's final return code.
+    // Keep draining and delivering to the other consumer until the task ends.
     let mut sink_error = None;
+    let mut history_error = None;
+    let mut sequence = history.next_sequence();
     let mut filter = via_include.then(|| Include::new(code));
-    let mut emit = |text: &str| -> Result<()> {
+    let mut emit = |text: &str| {
         if !text.is_empty() {
-            let sequence = history.next_sequence();
-            history.append("text", text)?;
+            if history_error.is_none() {
+                history_error = history.append("text", text).err();
+            }
             if sink_error.is_none() {
                 sink_error = on_output(RunOutput {
                     run_id,
@@ -116,10 +125,10 @@ pub(super) fn relay(
                 })
                 .err();
             }
+            sequence += 1;
         }
-        Ok(())
     };
-    let mut forward = |chunk: String| -> Result<()> {
+    let mut forward = |chunk: String| {
         if let Some(filter) = filter.as_mut() {
             emit(&filter.push(&chunk))
         } else {
@@ -128,17 +137,21 @@ pub(super) fn relay(
     };
     if let Some(output) = &mut stream {
         while let Some(chunk) = wait(&task, || output.next_chunk())? {
-            forward(chunk.output)?;
+            forward(chunk.output);
         }
     }
     let result = wait(&task, || task.wait())?;
     if stream.is_none() {
-        forward(result.output)?
+        forward(result.output);
     }
     if let Some(filter) = filter {
-        emit(&filter.finish())?
+        emit(&filter.finish());
     }
-    Ok((result.return_code, sink_error))
+    Ok(RelayResult {
+        return_code: result.return_code,
+        sink_error,
+        history_error,
+    })
 }
 
 #[cfg(test)]

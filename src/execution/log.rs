@@ -1,4 +1,4 @@
-use super::input::command_transcript;
+use super::{export::dated_path, input::command_transcript};
 use chrono::{DateTime, Local};
 use std::{
     fs::{DirBuilder, File, OpenOptions, TryLockError},
@@ -98,7 +98,7 @@ impl SessionLog {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             options
         };
-        let (path, mut file) = if let Some(path) = requested {
+        let (path, file) = if let Some(path) = requested {
             let path = working_dir.join(path);
             let file = options().create(true).open(&path).map_err(|err| {
                 io::Error::new(
@@ -110,15 +110,9 @@ impl SessionLog {
         } else {
             let dir = working_dir.join(".stata");
             DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-            let stamp = started.format("%Y-%m-%d_%H-%M-%S");
             let mut suffix = 1;
             loop {
-                let name = if suffix == 1 {
-                    format!("{stamp}.log")
-                } else {
-                    format!("{stamp}-{suffix}.log")
-                };
-                let path = dir.join(name);
+                let path = dated_path(&dir, started, suffix, "log");
                 match options().create_new(true).open(&path) {
                     Ok(file) => break (path, file),
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => suffix += 1,
@@ -131,6 +125,15 @@ impl SessionLog {
                 }
             }
         };
+        Self::start(file, path, started, session_id)
+    }
+
+    pub(super) fn start(
+        mut file: File,
+        path: PathBuf,
+        started: &DateTime<Local>,
+        session_id: &str,
+    ) -> io::Result<Self> {
         if !file.metadata()?.is_file() {
             return Err(io::Error::other(format!(
                 "Expected a regular log file: {}",

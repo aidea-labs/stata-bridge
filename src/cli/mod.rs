@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use stata_bridge::mcp::{self, Transport};
 use std::process::ExitCode;
 
 mod config;
@@ -28,6 +29,13 @@ enum Commands {
     /// Read help from the local Stata installation.
     Help(help::HelpArgs),
 
+    /// Start the Stata MCP server for an AI client.
+    McpServer {
+        /// Use standard streams or Streamable HTTP on http://127.0.0.1:8765/mcp.
+        #[arg(short, long, value_enum, default_value_t = Transport::Stdio)]
+        transport: Transport,
+    },
+
     /// Start an interactive Stata session. Type exit to close it.
     #[command(
         after_help = "Use ↑ for command history, Ctrl+C to interrupt and Ctrl+D to exit.\nCommands and output are stored locally in SQLite. Use --db-path to locate the file."
@@ -38,16 +46,18 @@ enum Commands {
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
 
-    match cli.command {
-        Commands::Discovery(args) => discovery::run(args),
-        Commands::Config(args) => config::run(args),
-        Commands::Help(args) => help::run(args),
-        Commands::Run(args) => match run::run(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        },
+    let result = match cli.command {
+        Commands::Discovery(args) => return discovery::run(args),
+        Commands::Config(args) => return config::run(args),
+        Commands::Help(args) => return help::run(args),
+        Commands::McpServer { transport } => mcp::run(transport),
+        Commands::Run(args) => run::run(args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
     }
 }

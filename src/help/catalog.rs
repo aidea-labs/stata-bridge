@@ -1,6 +1,6 @@
 use crate::{
     config::StataBridgeConfig,
-    discovery::{DiscoveryTrait, StataDiscovery},
+    discovery::{DiscoveryTrait, StataDiscovery, StataInstallation},
 };
 use directories::BaseDirs;
 use std::{
@@ -49,7 +49,15 @@ impl HelpCatalog {
 
     /// Load the local help search paths from the configured Stata installation.
     pub fn discover() -> io::Result<Self> {
-        let root = installation_root()?;
+        Ok(Self::from_install_dir(&installation_root()?))
+    }
+
+    /// Load the ado search paths for a Stata installation the caller has selected.
+    pub fn from_installation(installation: &StataInstallation) -> Self {
+        Self::from_install_dir(&installation.install_dir)
+    }
+
+    fn from_install_dir(root: &Path) -> Self {
         let home = BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
         let user_ado = home.map(|home| {
             if cfg!(target_os = "macos") {
@@ -70,7 +78,7 @@ impl HelpCatalog {
                     "" => None,
                     "BASE" => Some(root.join("ado/base")),
                     "SITE" => Some(root.join("ado/site")),
-                    "STATA" => Some(root.clone()),
+                    "STATA" => Some(root.to_path_buf()),
                     "PERSONAL" => user_ado.as_ref().map(|ado| ado.join("personal")),
                     "PLUS" => user_ado.as_ref().map(|ado| ado.join("plus")),
                     "OLDPLACE" => user_ado.clone(),
@@ -79,7 +87,7 @@ impl HelpCatalog {
             })
             .filter(|directory| seen.insert(directory.clone()))
             .collect();
-        Ok(Self { directories })
+        Self { directories }
     }
 
     pub(super) fn document(&self, topic: &str) -> io::Result<Option<String>> {

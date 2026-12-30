@@ -38,3 +38,5 @@ pub mod config;
 pub mod help;
 
 pub mod execution;
+
+pub mod mcp;

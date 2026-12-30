@@ -1,5 +1,6 @@
 //! Numbered Stata execution with SQLite history and optional text logs.
 
+mod export;
 mod history;
 mod input;
 mod log;
@@ -19,6 +20,10 @@ use std::{
     },
 };
 
+pub(crate) use export::ExportFormat;
+pub use history::RunHistory;
+pub(crate) use history::SubmittedBatch;
+pub(crate) use input::command_transcript;
 pub use input::{collect_block, read_codeblock};
 
 /// An error from the worker, history database, log, or a caller's output sink.
@@ -29,6 +34,9 @@ type Result<T> = std::result::Result<T, ExecutionError>;
 #[derive(Debug)]
 pub struct RunFailure {
     pub run_id: u64,
+    // The worker may have returned a definitive result before SQLite failed.
+    pub(crate) receipt: Option<RunReceipt>,
+    pub(crate) history_saved: bool,
     source: ExecutionError,
 }
 
@@ -53,6 +61,14 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    fn from_return_code(code: i32, interrupted: bool) -> Self {
+        match code {
+            0 => Self::Done,
+            1 if interrupted => Self::Interrupted,
+            _ => Self::Fail,
+        }
+    }
+
     fn database_name(self) -> &'static str {
         match self {
             Self::Done => "Done",
@@ -163,6 +179,12 @@ impl RunOptions {
     pub fn interrupt_handle(&self) -> RunInterrupt {
         self.interrupt.clone()
     }
+
+    /// Use a handle owned by the caller for the lifetime of this session.
+    pub fn with_interrupt(mut self, interrupt: RunInterrupt) -> Self {
+        self.interrupt = interrupt;
+        self
+    }
 }
 
 /// A private Stata worker with durable, independently numbered executions.
@@ -214,6 +236,11 @@ impl RunSession {
         self.history.session_id()
     }
 
+    /// Read finished runs without borrowing the live worker.
+    pub fn history(&self) -> RunHistory {
+        self.history.reader()
+    }
+
     /// Query archived graphs by session and run, including after shutdown.
     pub fn graphs(&self) -> &GraphStore {
         &self.history.store
@@ -222,6 +249,25 @@ impl RunSession {
     /// Obtain a handle for interrupting this session's active command.
     pub fn interrupt_handle(&self) -> RunInterrupt {
         self.interrupt.clone()
+    }
+
+    /// Read the active dataset's observation and variable counts without recording a run.
+    pub fn dataset_dimensions(&mut self) -> Result<(u64, u64)> {
+        self.interrupt.check_cancelled()?;
+        let session = self.session.as_mut().ok_or("Stata run session is closed")?;
+        let result = session.execute(r#"display %21.0f c(N) " " %21.0f c(k)"#)?;
+        if result.return_code != 0 {
+            return Err(format!("Stata r({}): {}", result.return_code, result.output).into());
+        }
+        let mut counts = result.output.split_whitespace();
+        match (
+            counts.next().and_then(|n| n.parse().ok()),
+            counts.next().and_then(|n| n.parse().ok()),
+            counts.next(),
+        ) {
+            (Some(observations), Some(variables), None) => Ok((observations, variables)),
+            _ => Err(format!("Unexpected Stata output: {}", result.output).into()),
+        }
     }
 
     /// Execute one command or complete block, preserving its SQLite run ID.
@@ -233,22 +279,56 @@ impl RunSession {
         code: &str,
         on_output: impl FnMut(RunOutput<'_>) -> io::Result<()>,
     ) -> Result<RunReceipt> {
+        self.run_scoped(code, None, on_output)
+    }
+
+    /// A batch can be cancelled independently of the session's shutdown handle.
+    pub(crate) fn run_scoped(
+        &mut self,
+        code: &str,
+        reservation: Option<(u64, &SubmittedBatch)>,
+        on_output: impl FnMut(RunOutput<'_>) -> io::Result<()>,
+    ) -> Result<RunReceipt> {
+        let submitted_batch = reservation.map(|(_, batch)| batch);
+        let batch = submitted_batch.map(|batch| &batch.interrupt);
         self.interrupt.check_cancelled()?;
+        if let Some(batch) = batch {
+            batch.check_cancelled()?;
+        }
         let session = self.session.as_mut().ok_or("Stata run session is closed")?;
         self.history.check_log()?;
         let prepared = output::prepare(code);
         let (run_id, submitted) = {
             let mut active = self.interrupt.0.active.lock().unwrap();
+            let mut scoped = batch.map(|handle| handle.0.active.lock().unwrap());
             self.interrupt.check_cancelled()?;
-            self.history.begin(code, prepared.is_ok(), || {
-                // Admission can wait for SQLite's writer lock.
-                self.interrupt.check_cancelled()?;
-                Ok(prepared.and_then(|(command, source)| {
-                    let (task, stream) = output::submit(session, command)?;
-                    active.task = Some(task.clone());
-                    Ok((task, stream, source))
-                }))
-            })?
+            self.history.begin(
+                code,
+                prepared.is_ok(),
+                reservation.map(|(id, _)| id),
+                || {
+                    // Admission can wait for SQLite's writer lock.
+                    self.interrupt.check_cancelled()?;
+                    if let Some(batch) = batch {
+                        batch.check_cancelled()?;
+                    }
+                    let submitted = prepared.and_then(|(command, source)| {
+                        let (task, stream) = output::submit(session, command)?;
+                        active.task = Some(task.clone());
+                        if let Some(scoped) = scoped.as_mut() {
+                            scoped.task = Some(task.clone());
+                        }
+                        Ok((task, stream, source))
+                    });
+                    // Roll back Pending -> Running if dispatch itself failed.
+                    // Direct CLI calls retain their original preparation errors.
+                    if reservation.is_some() {
+                        submitted.map(Ok)
+                    } else {
+                        Ok(submitted)
+                    }
+                },
+            )?
         };
         self.history.mirror_command();
         let outcome = submitted.and_then(|(task, stream, source)| {
@@ -262,32 +342,54 @@ impl RunSession {
                 on_output,
             )
         });
-        let interrupted = std::mem::take(&mut *self.interrupt.0.active.lock().unwrap()).interrupted;
-        let finish = || -> Result<RunReceipt> {
-            let (return_code, sink_error) = match outcome {
-                Ok(completed) => completed,
-                Err(error) => {
-                    let recorded = self.history.append("error", &error.to_string());
-                    self.history.finish(None, interrupted, Default::default())?;
-                    recorded?;
-                    return Err(error);
-                }
-            };
-            let graphs = session.capture_recent_graphs();
-            let status = self
-                .history
-                .finish(Some(return_code), interrupted, graphs)?;
-            if let Some(error) = sink_error {
-                return Err(error.into());
-            }
-            self.history.check_log()?;
-            Ok(RunReceipt {
+        let mut interrupted =
+            std::mem::take(&mut *self.interrupt.0.active.lock().unwrap()).interrupted;
+        if let Some(batch) = batch {
+            interrupted |= std::mem::take(&mut *batch.0.active.lock().unwrap()).interrupted;
+        }
+        let failure = |source, receipt, history_saved| -> ExecutionError {
+            RunFailure {
                 run_id,
-                status,
-                return_code,
-            })
+                receipt,
+                history_saved,
+                source,
+            }
+            .into()
         };
-        finish().map_err(|source| RunFailure { run_id, source }.into())
+        let output::RelayResult {
+            return_code,
+            sink_error,
+            history_error,
+        } = match outcome {
+            Ok(completed) => completed,
+            Err(error) => {
+                let recorded = self.history.append("error", &error.to_string());
+                self.history
+                    .finish(None, interrupted, Default::default(), submitted_batch)
+                    .map_err(|err| failure(err, None, false))?;
+                recorded.map_err(|err| failure(err, None, false))?;
+                return Err(failure(error, None, true));
+            }
+        };
+        let receipt = RunReceipt {
+            run_id,
+            status: RunStatus::from_return_code(return_code, interrupted),
+            return_code,
+        };
+        let graphs = session.capture_recent_graphs();
+        self.history
+            .finish(Some(return_code), interrupted, graphs, submitted_batch)
+            .map_err(|err| failure(err, Some(receipt), false))?;
+        if let Some(error) = history_error {
+            return Err(failure(error, Some(receipt), false));
+        }
+        if let Some(error) = sink_error {
+            return Err(failure(error.into(), Some(receipt), true));
+        }
+        self.history
+            .check_log()
+            .map_err(|err| failure(err.into(), Some(receipt), true))?;
+        Ok(receipt)
     }
 
     /// Shut down and reap Stata, close the history, and flush the optional log.
