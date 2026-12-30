@@ -72,6 +72,7 @@ struct ExportArgs {
     path: Option<PathBuf>,
 }
 
+#[allow(dead_code)] // Retained until snapshot tools are ready.
 #[derive(Deserialize, schemars::JsonSchema)]
 struct SnapshotArgs {
     /// Local path to the worker snapshot.
@@ -565,7 +566,9 @@ impl StataMcp {
         .await)
     }
 
-    #[tool(description = "Return observation and variable counts for the current Stata dataset.")]
+    // Register only after dataset inspection is complete.
+    // #[tool(description = "Return observation and variable counts for the current Stata dataset.")]
+    #[allow(dead_code)]
     async fn inspect_data(&self) -> Result<Json<JsonObject>, String> {
         let (observations, variables) = self.with_session(RunSession::dataset_dimensions).await?;
         let mut summary = JsonObject::new();
@@ -613,7 +616,9 @@ impl StataMcp {
         self.export_history(ExportFormat::Log, path).await
     }
 
-    #[tool(description = "Save an idle worker's process state. Not implemented yet.")]
+    // Register only once worker snapshot saving is implemented.
+    // #[tool(description = "Save an idle worker's process state.")]
+    #[allow(dead_code)]
     fn worker_snapshot_save(
         &self,
         Parameters(SnapshotArgs { path: _path }): Parameters<SnapshotArgs>,
@@ -622,9 +627,9 @@ impl StataMcp {
         Err("Worker snapshot saving is not implemented yet.".into())
     }
 
-    #[tool(
-        description = "Restore a worker snapshot without replaying commands. Not implemented yet."
-    )]
+    // Register only once worker snapshot restoration is implemented.
+    // #[tool(description = "Restore a worker snapshot without replaying commands.")]
+    #[allow(dead_code)]
     fn worker_snapshot_reload(
         &self,
         Parameters(SnapshotArgs { path: _path }): Parameters<SnapshotArgs>,

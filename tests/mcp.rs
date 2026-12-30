@@ -174,18 +174,7 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
         let tools = client.list_all_tools().await?;
         let mut names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         names.sort_unstable();
-        assert_eq!(
-            names,
-            [
-                "export_as_log",
-                "export_to_dofile",
-                "help",
-                "inspect_data",
-                "run",
-                "worker_snapshot_reload",
-                "worker_snapshot_save"
-            ]
-        );
+        assert_eq!(names, ["export_as_log", "export_to_dofile", "help", "run"]);
 
         let schema = |name: &str| {
             &tools
@@ -213,13 +202,21 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
             assert!(export.get("required").is_none_or(|v| v == &json!([])));
         }
 
-        for name in ["worker_snapshot_save", "worker_snapshot_reload"] {
-            let snapshot = schema(name);
-            assert_eq!(snapshot["required"], json!(["path"]));
-            assert_eq!(snapshot["properties"]["path"]["type"], "string");
-            let request = CallToolRequestParams::new(name)
-                .with_arguments(serde_json::from_value(json!({"path": "test.snapshot"}))?);
-            assert_eq!(client.call_tool(request).await?.is_error, Some(true));
+        for name in [
+            "inspect_data",
+            "worker_snapshot_save",
+            "worker_snapshot_reload",
+        ] {
+            let mut request = CallToolRequestParams::new(name);
+            if name != "inspect_data" {
+                request = request
+                    .with_arguments(serde_json::from_value(json!({"path": "test.snapshot"}))?);
+            }
+            let error = client
+                .call_tool(request)
+                .await
+                .expect_err("unregistered tool");
+            assert!(error.to_string().contains("tool not found"), "{error}");
         }
 
         let missing = client.call_tool(CallToolRequestParams::new("run")).await?;
@@ -280,7 +277,6 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         assert!(children().is_empty());
 
         let database = dir.path().join(".statamcp/worker.db");
-        let inspect = || client.call_tool(CallToolRequestParams::new("inspect_data"));
         let run =
             |blocks: &[&str]| {
                 client.call_tool(CallToolRequestParams::new("run").with_arguments(
@@ -306,14 +302,6 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(first["runs"][1]["output"].as_str().unwrap().trim(), "74");
         let worker = children();
         assert_eq!(worker.lines().count(), 1);
-
-        let (a, b) = tokio::try_join!(inspect(), inspect())?;
-        for reply in [a, b] {
-            assert_eq!(
-                reply.into_typed::<serde_json::Value>()?,
-                json!({"observations": 74, "variables": 12})
-            );
-        }
 
         let failure = run(&["display no_such_var", "display 123456", "clear"]).await?;
         assert_eq!(failure.content.len(), 1);
