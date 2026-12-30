@@ -613,6 +613,90 @@ async fn run_returns_png_blocks_for_only_the_current_runs()
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+#[ignore = "requires a licensed Stata installation"]
+async fn ordinary_cancellation_stops_only_the_requested_batch()
+-> Result<(), stata_bridge::execution::ExecutionError> {
+    use rmcp::{
+        model::{
+            CallToolRequest, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
+        },
+        service::PeerRequestOptions,
+    };
+
+    for capabilities in [
+        ClientCapabilities::default(),
+        ClientCapabilities::builder().enable_tasks().build(),
+    ] {
+        let home = tempfile::tempdir()?;
+        let mut server = isolated(home.path())
+            .env(
+                "STATA_APP_PATH",
+                std::env::var_os("STATA_APP_PATH")
+                    .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into()),
+            )
+            .spawn()?;
+        let config = ClientConfig::new(capabilities, Implementation::from_build_env())
+            .with_protocol_version(ProtocolVersion::V_2025_11_25);
+        let client = config
+            .serve((server.stdout.take().unwrap(), server.stdin.take().unwrap()))
+            .await?;
+        let run = |blocks: &[&str]| {
+            CallToolRequestParams::new("run")
+                .with_arguments(serde_json::from_value(json!({"codeblocks": blocks})).unwrap())
+        };
+        let submit = |blocks: &[&str]| {
+            client.peer().send_cancellable_request(
+                CallToolRequest::new(run(blocks)).into(),
+                PeerRequestOptions::no_options(),
+            )
+        };
+        let initial = client
+            .call_tool(run(&["set obs 1"]))
+            .await?
+            .structured_content
+            .unwrap();
+        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        let states = || -> rusqlite::Result<Vec<String>> {
+            db.prepare("SELECT status FROM runs WHERE run_id >= 2 ORDER BY run_id")?
+                .query_map([], |row| row.get(0))?
+                .collect()
+        };
+        // All cancellations happen before either request can become an MCP task.
+        timeout(Duration::from_secs(8), async {
+            let active = submit(&["sleep 12000", "generate marker = 456"]).await?;
+            while states()? != ["Running", "Pending"] {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let queued = submit(&["clear"]).await?;
+            while states()?.len() < 3 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            queued.cancel(None).await?;
+            while states()?[2] == "Pending" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(states()?, ["Running", "Pending", "Skipped"]);
+            active.cancel(None).await?;
+            // One observation and zero variables: neither clear nor generate ran.
+            let next = client
+                .call_tool(run(&[r#"display _N " " c(k)"#]))
+                .await?
+                .structured_content
+                .unwrap();
+            assert_eq!(states()?, ["Interrupt", "Skipped", "Skipped", "Done"]);
+            assert_eq!(next["session_id"], initial["session_id"]);
+            assert_eq!(next["runs"][0]["output"].as_str().unwrap().trim(), "1 0");
+            Ok::<_, stata_bridge::execution::ExecutionError>(())
+        })
+        .await??;
+        client.cancel().await?;
+        assert!(server.wait().await?.success());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 #[ignore = "requires licensed Stata and waits for real MCP task thresholds"]
 async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
 -> Result<(), stata_bridge::execution::ExecutionError> {

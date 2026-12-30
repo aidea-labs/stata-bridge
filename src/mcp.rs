@@ -357,23 +357,53 @@ fn run_batch(
     })
 }
 
+async fn cancel_work(
+    batch: Option<RunInterrupt>,
+    work: impl Send + 'static,
+) -> Result<(), tokio::task::JoinError> {
+    if let Some(batch) = batch {
+        // Both the Stata break handshake and releasing queued SQLite reservations can block.
+        tokio::task::spawn_blocking(move || {
+            batch.cancel();
+            drop(work);
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 async fn wait_or_defer(
     tasks: Option<&TaskManager>,
     wait: Duration,
     batch: Option<RunInterrupt>,
+    cancelled: impl Future<Output = ()>,
     work: impl Future<Output = Result<CallToolResult, String>> + Send + 'static,
 ) -> CallToolResponse {
     let mut work = Box::pin(async move {
         work.await
             .unwrap_or_else(|message| CallToolResult::error(vec![ContentBlock::text(message)]))
     });
-    let Some(tasks) = tasks else {
-        return work.await.into();
+    // Only listen to the request until handoff: rmcp also cancels its token
+    // when the task ID is returned. After that only tasks/cancel owns the batch.
+    let defer = async {
+        let Some(tasks) = tasks else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep(wait).await;
+        tasks
     };
-    // Timeout only the wait. Move the same in-flight future into the task.
-    if let Ok(result) = tokio::time::timeout(wait, work.as_mut()).await {
-        return result.into();
-    }
+    let tasks = tokio::select! {
+        biased;
+        _ = cancelled => {
+            let message = match cancel_work(batch, work).await {
+                Ok(()) => "Request cancelled".to_owned(),
+                Err(err) => err.to_string(),
+            };
+            return CallToolResult::error(vec![ContentBlock::text(message)]).into();
+        }
+        result = &mut work => return result.into(),
+        tasks = defer => tasks,
+    };
     // TODO: Push completion via notifications/tasks once rmcp supports task IDs
     // in subscriptions/listen. Keep tasks/get for clients that poll.
     // rmcp's default five-minute TTL would expire long Stata computations.
@@ -384,15 +414,8 @@ async fn wait_or_defer(
                 biased;
                 result = &mut work => Ok(result),
                 _ = task.cancelled() => {
-                    if let Some(batch) = batch {
-                        // The break handshake may block. Only the owning batch can be stopped.
-                        tokio::task::spawn_blocking(move || {
-                            batch.cancel();
-                            // Dropping a queued reservation may need SQLite's writer lock.
-                            drop(work);
-                        }).await
-                            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
-                    }
+                    cancel_work(batch, work).await
+                        .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
                     Err(TaskExit::Cancelled)
                 }
             }
@@ -601,6 +624,7 @@ impl StataMcp {
             self.task_manager(&context),
             wait,
             Some(batch.clone()),
+            context.ct.cancelled(),
             async move {
                 // Serialize admission only. Later calls can reserve IDs while Stata is busy.
                 let admission = mcp.admission.lock().await;
@@ -656,15 +680,21 @@ impl StataMcp {
         context: RequestContext<RoleServer>,
     ) -> CallToolResponse {
         let installation = self.worker.installation.clone();
-        wait_or_defer(self.task_manager(&context), HELP_WAIT, None, async move {
-            let text = tokio::task::spawn_blocking(move || {
-                HelpCatalog::from_installation(&installation).lookup(&command)
-            })
-            .await
-            .map_err(|err| err.to_string())?
-            .map_err(|err| err.to_string())?;
-            Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
-        })
+        wait_or_defer(
+            self.task_manager(&context),
+            HELP_WAIT,
+            None,
+            context.ct.cancelled(),
+            async move {
+                let text = tokio::task::spawn_blocking(move || {
+                    HelpCatalog::from_installation(&installation).lookup(&command)
+                })
+                .await
+                .map_err(|err| err.to_string())?
+                .map_err(|err| err.to_string())?;
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+            },
+        )
         .await
     }
 
@@ -821,7 +851,29 @@ pub async fn run(transport: Transport) -> Result<(), ExecutionError> {
 mod tests {
     use super::*;
     use rmcp::model::TaskPayload;
+    use std::future::pending;
     use tokio::time::{Instant, sleep};
+
+    #[tokio::test(start_paused = true)]
+    async fn request_cancellation_reaches_the_batch_before_deferral() {
+        let tasks = TaskManager::new();
+        for manager in [None, Some(&tasks)] {
+            let batch = RunInterrupt::default();
+            let result = wait_or_defer(
+                manager,
+                run_wait(1),
+                Some(batch.clone()),
+                sleep(Duration::from_secs(1)),
+                async {
+                    sleep(Duration::from_secs(15)).await;
+                    Ok(CallToolResult::success(vec![]))
+                },
+            )
+            .await;
+            assert!(batch.is_cancelled());
+            assert!(matches!(result, CallToolResponse::Complete(_)));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_slow_calls_with_task_support_are_deferred() {
@@ -833,7 +885,7 @@ mod tests {
             )]))
         };
         let start = Instant::now();
-        let response = wait_or_defer(Some(&tasks), HELP_WAIT, None, slow_lookup()).await;
+        let response = wait_or_defer(Some(&tasks), HELP_WAIT, None, pending(), slow_lookup()).await;
         let CallToolResponse::Task(created) = response else {
             panic!("expected a task")
         };
@@ -849,9 +901,9 @@ mod tests {
         };
         assert_eq!(result["content"][0]["text"], "help result");
 
-        let legacy = wait_or_defer(None, HELP_WAIT, None, slow_lookup()).await;
+        let legacy = wait_or_defer(None, HELP_WAIT, None, pending(), slow_lookup()).await;
         assert!(matches!(legacy, CallToolResponse::Complete(_)));
-        let two = wait_or_defer(Some(&tasks), run_wait(2), None, slow_lookup()).await;
+        let two = wait_or_defer(Some(&tasks), run_wait(2), None, pending(), slow_lookup()).await;
         assert!(matches!(two, CallToolResponse::Complete(_)));
         assert_eq!(run_wait(1), Duration::from_secs(10));
         assert_eq!(run_wait(2), Duration::from_secs(20));
