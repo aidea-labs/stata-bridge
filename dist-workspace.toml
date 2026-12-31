@@ -1,0 +1,40 @@
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+# Release Please creates the tag and draft, then dispatches cargo-dist-release.yml.
+create-release = false
+dispatch-releases = true
+tag-namespace = "cargo-dist"
+pr-run-mode = "skip"
+hosting = ["github"]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    # Re-enable the Windows targets, installer, archive and runner together
+    # once the CLI, MCP server and worker build and pass tests on Windows.
+    # "aarch64-pc-windows-msvc",
+    # "x86_64-pc-windows-msvc",
+]
+installers = [
+    "shell",
+    # "powershell",
+]
+install-path = "~/.local/bin"
+install-updater = true
+unix-archive = ".tar.gz"
+# windows-archive = ".zip"
+checksum = "sha256"
+source-tarball = false
+
+# [dist.github-custom-runners]
+# aarch64-pc-windows-msvc = { runner = "windows-11-arm", host = "aarch64-pc-windows-msvc" }
+
+[dist.github-action-commits]
+"actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
