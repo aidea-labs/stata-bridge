@@ -1,0 +1,32 @@
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+# Release Please owns the release workflow in .github/workflows/publish.yml.
+allow-dirty = ["ci"]
+hosting = ["github"]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    # Re-enable the Windows targets, installer, archive and runner together
+    # once the CLI, MCP server and worker build and pass tests on Windows.
+    # "aarch64-pc-windows-msvc",
+    # "x86_64-pc-windows-msvc",
+]
+installers = [
+    "shell",
+    # "powershell",
+]
+install-path = "~/.local/bin"
+install-updater = true
+unix-archive = ".tar.gz"
+# windows-archive = ".zip"
+checksum = "sha256"
+source-tarball = false
+
+# [dist.github-custom-runners]
+# aarch64-pc-windows-msvc = { runner = "windows-11-arm", host = "aarch64-pc-windows-msvc" }

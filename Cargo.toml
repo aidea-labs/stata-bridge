@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A native Rust bridge for Stata."
 license = "AGPL-3.0-only"
+repository = "https://github.com/aidea-labs/stata-bridge"
 default-run = "stata-cli"
 
 [dependencies]
@@ -48,3 +49,7 @@ path = "src/main.rs"
 [[bin]]
 name = "stata-mcp"
 path = "src/bin/stata-mcp.rs"
+
+[profile.dist]
+inherits = "release"
+lto = "thin"
