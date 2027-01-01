@@ -1,0 +1,79 @@
+// Based on shadcn/ui sidebar-07. See ../ui/LICENSE.
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  useSidebar,
+} from "@/components/ui/sidebar";
+import { groupItems, views, type ViewGroup, type ViewId } from "@/views";
+import logo from "../../../src-tauri/icons/icon.png";
+
+type NavigationProps = {
+  active: ViewId;
+  onSelect: (id: ViewId) => void;
+};
+
+function NavigationGroup({
+  group,
+  active,
+  onSelect,
+}: NavigationProps & { group: ViewGroup }) {
+  return (
+    <SidebarMenu label={group}>
+      {groupItems(group).map((id) => {
+        const { label, icon: Icon } = views[id];
+        return (
+          <li key={id}>
+            <SidebarMenuButton
+              label={label}
+              isActive={id === active}
+              onClick={() => onSelect(id)}
+            >
+              <Icon />
+            </SidebarMenuButton>
+          </li>
+        );
+      })}
+    </SidebarMenu>
+  );
+}
+
+export function AppSidebar(props: NavigationProps) {
+  const { open } = useSidebar();
+  const hasWindowControls = navigator.platform.startsWith("Mac");
+
+  return (
+    <Sidebar>
+      {hasWindowControls && (
+        <div
+          aria-hidden="true"
+          data-slot="window-controls-space"
+          data-tauri-drag-region="deep"
+          className="h-10 shrink-0"
+        />
+      )}
+      <SidebarHeader>
+        <span className="grid size-8 shrink-0 place-items-center rounded-[10px] bg-neutral-900 dark:bg-neutral-800">
+          <img src={logo} alt="" draggable={false} className="size-6" />
+        </span>
+        {open && (
+          <div className="grid gap-0.5 whitespace-nowrap leading-tight">
+            <span className="text-body font-medium">Stata Bridge</span>
+            <span className="text-caption">Desktop</span>
+          </div>
+        )}
+      </SidebarHeader>
+      <nav aria-label="Main" className="flex min-h-0 flex-1 flex-col">
+        <SidebarContent>
+          <NavigationGroup group="Workspace" {...props} />
+        </SidebarContent>
+        <SidebarFooter>
+          <NavigationGroup group="System" {...props} />
+        </SidebarFooter>
+      </nav>
+    </Sidebar>
+  );
+}

@@ -13,8 +13,16 @@
     "windows": [
       {
         "title": "Stata Bridge Desktop",
-        "width": 800,
-        "height": 600
+        "width": 1000,
+        "height": 680,
+        "minWidth": 800,
+        "minHeight": 540,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 10,
+          "y": 42
+        }
       }
     ],
     "security": {
@@ -30,6 +38,10 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../src/components/ui/LICENSE": "licenses/shadcn-ui.txt",
+      "../node_modules/@fontsource-variable/geist/LICENSE": "licenses/geist.txt"
+    }
   }
 }
