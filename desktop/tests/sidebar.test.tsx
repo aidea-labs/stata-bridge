@@ -25,7 +25,7 @@ it("shows one view per destination and keeps the selected page when collapsed", 
   const user = userEvent.setup();
   render(<AppLayout />);
   const nav = screen.getByRole("navigation");
-  expect(within(nav).getAllByRole("button")).toHaveLength(5);
+  expect(within(nav).getAllByRole("button")).toHaveLength(6);
   expect(button("Home").getAttribute("aria-current")).toBe("page");
   for (const name of ["Discovery", "Agents", "Updates", "Settings", "Home"]) {
     await user.click(button(name));

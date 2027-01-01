@@ -1,8 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { Bot, Check, ChevronDown, Copy, Play, Terminal } from "lucide-react";
-import openai from "@lobehub/icons-static-svg/icons/openai.svg";
-import claude from "@lobehub/icons-static-svg/icons/claudecode-color.svg";
-import deepseek from "@lobehub/icons-static-svg/icons/deepseek-color.svg";
+import { clients } from "@/lib/agents";
 import { AgentCard } from "@/components/common/AgentCard";
 import { CommandOutput } from "@/components/common/CommandOutput";
 import { ConfigDiff } from "@/components/common/ConfigDiff";
@@ -10,12 +8,6 @@ import { SettingsPage } from "@/components/common/SettingsPage";
 import { Button } from "@/components/ui/button";
 import { desktop, type Agent, type AgentPreview } from "@/lib/desktop";
 import { useText } from "@/lib/language";
-
-const clients = [
-  { id: "codex", name: "OpenAI Codex", icon: openai },
-  { id: "claude", name: "Claude Code", icon: claude },
-  { id: "deepseek", name: "DeepSeek Harness", icon: deepseek },
-] as const;
 
 function agentError(error: unknown) {
   switch (error) {

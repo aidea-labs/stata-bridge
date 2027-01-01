@@ -10,19 +10,23 @@ import {
 } from "@/components/ui/sidebar";
 import { groupItems, views, type ViewGroup, type ViewId } from "@/views";
 import { useText } from "@/lib/language";
+import github from "@lobehub/icons-static-svg/icons/github.svg";
 import logo from "../../../src-tauri/icons/icon.png";
 
 type NavigationProps = {
   active: ViewId;
   onSelect: (id: ViewId) => void;
+  onGithub: () => void;
 };
 
 function NavigationGroup({
   group,
   active,
   onSelect,
+  onGithub,
 }: NavigationProps & { group: ViewGroup }) {
   const t = useText();
+  const { open } = useSidebar();
   return (
     <SidebarMenu label={t[group]}>
       {groupItems(group).map((id) => {
@@ -39,6 +43,22 @@ function NavigationGroup({
           </li>
         );
       })}
+      {group === "System" && (
+        <li>
+          <SidebarMenuButton label="GitHub" isActive={false} onClick={onGithub}>
+            <img
+              src={github}
+              alt=""
+              draggable={false}
+              className={
+                open
+                  ? "size-sidebar-icon dark:invert"
+                  : "size-sidebar-icon-collapsed dark:invert"
+              }
+            />
+          </SidebarMenuButton>
+        </li>
+      )}
     </SidebarMenu>
   );
 }

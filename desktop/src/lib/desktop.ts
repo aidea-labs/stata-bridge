@@ -1,5 +1,10 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+export type HomeAction =
+  | "terminal"
+  | "configFolder"
+  | "documentation"
+  | "github";
 export type Installation = { path: string; name: string; usable: boolean };
 export type Configuration = {
   configPath: string;
@@ -30,6 +35,8 @@ export type CheckResult =
   | { status: "available"; version: string };
 
 export const desktop = {
+  activeStata: () => invoke<Installation | null>("active_stata"),
+  homeAction: (action: HomeAction) => invoke<void>("home_action", { action }),
   configuration: () => invoke<Configuration>("get_configuration"),
   discover: () => invoke<Installation[]>("discover_stata"),
   select: (path: string | null) =>

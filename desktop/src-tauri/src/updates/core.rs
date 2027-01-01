@@ -196,6 +196,12 @@ fn mcp_path(root: &Path) -> io::Result<PathBuf> {
     Ok(root.join("current/stata-mcp"))
 }
 
+pub(crate) fn cli_path(app: &AppHandle) -> Result<PathBuf, &'static str> {
+    let root = root(app)?;
+    current(&root).map_err(|_| "coreMissing")?;
+    Ok(root.join("current/stata-cli"))
+}
+
 #[tauri::command]
 pub fn agent_command(app: AppHandle) -> Result<PathBuf, &'static str> {
     mcp_path(&root(&app)?).map_err(|_| "coreMissing")

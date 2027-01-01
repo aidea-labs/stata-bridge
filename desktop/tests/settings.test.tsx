@@ -26,6 +26,8 @@ const empty: Configuration = {
 const chosen = { ...empty, stataPath: stata.path, installation: stata };
 vi.mock("../src/lib/desktop", () => ({
   desktop: {
+    activeStata: vi.fn(),
+    homeAction: vi.fn(),
     configuration: vi.fn(),
     discover: vi.fn(),
     select: vi.fn(),
@@ -43,6 +45,7 @@ vi.mock("../src/lib/desktop", () => ({
   },
 }));
 beforeEach(() => {
+  vi.mocked(desktop.activeStata).mockResolvedValue(stata);
   vi.mocked(desktop.coreVersion).mockResolvedValue("1.0.0");
   vi.mocked(desktop.externalInstalls).mockResolvedValue([]);
   vi.mocked(desktop.agentCommand).mockResolvedValue("/test/current/stata-mcp");

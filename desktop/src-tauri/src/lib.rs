@@ -1,5 +1,7 @@
 mod agents;
+mod home;
 mod settings;
+mod terminal;
 mod updates;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -13,6 +15,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            home::home_action,
+            settings::active_stata,
             agents::preview_agent,
             agents::apply_agent,
             agents::cli::run_agent,

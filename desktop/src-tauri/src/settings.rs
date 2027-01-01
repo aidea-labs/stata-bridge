@@ -14,9 +14,9 @@ use toml_edit::{DocumentMut, value};
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Installation {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     name: String,
-    usable: bool,
+    pub(crate) usable: bool,
 }
 
 impl From<StataInstallation> for Installation {
@@ -72,6 +72,30 @@ pub async fn get_configuration() -> Result<Configuration, &'static str> {
     tauri::async_runtime::spawn_blocking(read_config)
         .await
         .map_err(|_| "readConfig")?
+}
+
+// Match stata-cli run: an explicit path wins even if it is no longer usable.
+fn resolve_stata(discovery: &impl DiscoveryTrait, path: Option<PathBuf>) -> Option<Installation> {
+    match path {
+        Some(path) => discovery.discover_from_path(&path),
+        None => discovery.auto_select_installation(&discovery.discover()),
+    }
+    .map(Installation::from)
+}
+
+pub(crate) fn active_installation() -> Result<Option<Installation>, &'static str> {
+    let path = match env::var_os("STATA_APP_PATH") {
+        Some(path) => Some(path.into()),
+        None => StataBridgeConfig::get_stata_path().map_err(|_| "readConfig")?,
+    };
+    Ok(resolve_stata(&StataDiscovery, path))
+}
+
+#[tauri::command]
+pub async fn active_stata() -> Result<Option<Installation>, &'static str> {
+    tauri::async_runtime::spawn_blocking(active_installation)
+        .await
+        .map_err(|_| "discovery")?
 }
 
 #[tauri::command]
@@ -189,7 +213,10 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let list = discover_stata().await.unwrap();
             let found = list.iter().find(|app| app.usable).unwrap();
+            assert!(active_stata().await.unwrap().is_some_and(|app| app.usable));
+            assert!(resolve_stata(&StataDiscovery, Some(dir.clone().into())).is_none());
             let config = select_stata(Some(found.path.clone())).await.unwrap();
+            assert_eq!(active_stata().await.unwrap().unwrap().path, found.path);
             assert_eq!(config.stata_path.as_ref(), Some(&found.path));
             assert_eq!(
                 StataBridgeConfig::get_stata_path().unwrap().as_ref(),

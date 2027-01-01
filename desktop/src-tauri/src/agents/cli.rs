@@ -3,7 +3,7 @@ use crate::settings::is_executable;
 use serde::Serialize;
 use std::{
     env,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, mpsc},
@@ -202,16 +202,6 @@ pub async fn run_agent(
     .map_err(|_| FAILED)?
 }
 
-#[cfg(target_os = "macos")]
-fn terminal_script(exe: &Path, home: &Path, prompt: &str) -> Result<String> {
-    let exe = exe.to_str().ok_or(MISSING)?;
-    let home = shlex::try_quote(home.to_str().ok_or(MISSING)?).map_err(|_| FAILED)?;
-    let launch = shlex::try_join([exe, prompt]).map_err(|_| FAILED)?;
-    Ok(format!(
-        "#!/bin/sh\n/bin/rm -- \"$0\"\ncd {home} || exit 1\nexec {launch}\n"
-    ))
-}
-
 // A separate, user-confirmed interactive session. No shell is used for MCP installation.
 #[tauri::command]
 pub async fn open_agent_help(app: AppHandle, agent: Agent, prompt: String) -> Result<()> {
@@ -225,46 +215,8 @@ pub async fn open_agent_help(app: AppHandle, agent: Agent, prompt: String) -> Re
     let home = app.path().home_dir().map_err(|_| MISSING)?;
     let exe = locate(agent, &home)?;
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut script = tempfile::Builder::new()
-                .prefix("Stata-Bridge-")
-                .suffix(".command")
-                .tempfile()
-                .map_err(|_| FAILED)?;
-            script
-                .write_all(terminal_script(&exe, &home, &prompt)?.as_bytes())
-                .map_err(|_| FAILED)?;
-            script
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| FAILED)?;
-            let script = script.into_temp_path().keep().map_err(|_| FAILED)?;
-            let status = Command::new("/usr/bin/open")
-                .args(["-b", "com.apple.Terminal"])
-                .arg(&script)
-                .status();
-            if !status.is_ok_and(|s| s.success()) {
-                let _ = std::fs::remove_file(script);
-                return Err("agentTerminal");
-            }
-            Ok(())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let mut child = Command::new("x-terminal-emulator")
-                .current_dir(home)
-                .arg("-e")
-                .arg(exe)
-                .arg(prompt)
-                .spawn()
-                .map_err(|_| "agentTerminal")?;
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
-            Ok(())
-        }
+        crate::terminal::open(&home, &[exe.to_str().ok_or(MISSING)?, &prompt])
+            .map_err(|_| "agentTerminal")
     })
     .await
     .map_err(|_| FAILED)?
@@ -347,23 +299,6 @@ mod tests {
         );
         assert!(!preview.diff.contains("secret"));
         assert!(preview.cli.is_none());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn terminal_treats_the_prompt_as_one_literal_argument() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test handoff.command");
-        let prompt = "Please inspect 'my example' with spaces ($HOME) and \"quotes\".";
-        fs::write(
-            &path,
-            terminal_script(Path::new("/bin/echo"), dir.path(), prompt).unwrap(),
-        )
-        .unwrap();
-        let out = Command::new("/bin/sh").arg(&path).output().unwrap();
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), prompt);
-        assert!(!path.exists());
     }
 
     #[test]
