@@ -21,10 +21,13 @@ tauri-plugin-updater = { version = "2.14", default-features = false, features = 
 tauri-plugin-opener = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 semver = "1"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 flate2 = "1"
 tar = "0.4"
 sha2 = "0.11"
+yaml_serde = "0.10.7"
+similar = "2.7"
+shlex = "2"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

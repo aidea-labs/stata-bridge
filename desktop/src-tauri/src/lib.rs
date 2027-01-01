@@ -1,3 +1,4 @@
+mod agents;
 mod settings;
 mod updates;
 
@@ -12,12 +13,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            agents::preview_agent,
+            agents::apply_agent,
+            agents::cli::run_agent,
+            agents::cli::open_agent_help,
             settings::get_configuration,
             settings::discover_stata,
             settings::select_stata,
             updates::check_desktop_update,
             updates::open_releases,
             updates::core::core_version,
+            updates::core::agent_command,
             updates::external::external_installs,
             updates::external::update_external,
             updates::core::check_core_update,

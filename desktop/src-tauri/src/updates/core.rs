@@ -190,6 +190,17 @@ fn unpack(root: &Path, package: &Package, bytes: &[u8]) -> io::Result<()> {
     activate(root, stage, &package.version)
 }
 
+// Keep "current" in the configured path so upgrades also apply to the next Agent session.
+fn mcp_path(root: &Path) -> io::Result<PathBuf> {
+    current(root)?;
+    Ok(root.join("current/stata-mcp"))
+}
+
+#[tauri::command]
+pub fn agent_command(app: AppHandle) -> Result<PathBuf, &'static str> {
+    mcp_path(&root(&app)?).map_err(|_| "coreMissing")
+}
+
 #[tauri::command]
 pub async fn core_version(app: AppHandle) -> Result<String, &'static str> {
     current(&root(&app)?)
@@ -257,6 +268,9 @@ mod tests {
         bundle(&src);
         prepare(&root, &src).unwrap();
         let old = root.join("current").canonicalize().unwrap();
+        let command = mcp_path(&root).unwrap();
+        assert!(command.is_absolute());
+        assert_eq!(fs::read(&command).unwrap(), b"old");
         let bytes = archive(&PROGRAMS);
         let mut pkg = Package {
             version: Version::new(1, 0, 0),
@@ -276,6 +290,8 @@ mod tests {
         unpack(&root, &pkg, &bytes).unwrap();
         prepare(&root, &src).unwrap();
         assert_eq!(current(&root).unwrap(), pkg.version);
+        assert_eq!(mcp_path(&root).unwrap(), command);
+        assert_eq!(fs::read(&command).unwrap(), b"new");
         for program in PROGRAMS {
             assert_eq!(
                 fs::read(root.join("current").join(program)).unwrap(),

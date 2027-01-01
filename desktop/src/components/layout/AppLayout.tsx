@@ -9,6 +9,7 @@ import { views, type ViewId } from "@/views";
 import { LanguageContext, useLanguage, useText } from "@/lib/language";
 import { usePreferences } from "@/hooks/usePreferences";
 import { useUpdates } from "@/hooks/useUpdates";
+import { AgentsView } from "@/views/AgentsView";
 import { DiscoveryView } from "@/views/DiscoveryView";
 import { SettingsView } from "@/views/SettingsView";
 import { UpdateNotice, UpdatesView } from "@/views/UpdatesView";
@@ -73,6 +74,7 @@ export function AppLayout() {
                 }
               />
             )}
+            {active === "agents" && <AgentsView />}
             {active === "updates" && <UpdatesView updates={updates} />}
           </SidebarInset>
         </div>

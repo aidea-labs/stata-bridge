@@ -33,6 +33,11 @@ vi.mock("../src/lib/desktop", () => ({
     coreVersion: vi.fn(),
     externalInstalls: vi.fn(),
     updateExternal: vi.fn(),
+    agentCommand: vi.fn(),
+    previewAgent: vi.fn(),
+    applyAgent: vi.fn(),
+    runAgent: vi.fn(),
+    openAgentHelp: vi.fn(),
     install: vi.fn(),
     releases: vi.fn(),
   },
@@ -40,6 +45,23 @@ vi.mock("../src/lib/desktop", () => ({
 beforeEach(() => {
   vi.mocked(desktop.coreVersion).mockResolvedValue("1.0.0");
   vi.mocked(desktop.externalInstalls).mockResolvedValue([]);
+  vi.mocked(desktop.agentCommand).mockResolvedValue("/test/current/stata-mcp");
+  vi.mocked(desktop.previewAgent).mockImplementation(async (agent) => ({
+    path: "/test/" + agent,
+    revision: "rev-" + agent,
+    name: "stata-mcp",
+    configured: false,
+    before: agent === "deepseek" ? "old stata-cli" : null,
+    after: "new " + agent + " configuration",
+    cli:
+      agent === "deepseek"
+        ? null
+        : agent + " mcp add stata-mcp -- /test/current/stata-mcp",
+    diff:
+      agent === "deepseek"
+        ? "@@ -1 +1 @@\n-old stata-cli\n+new deepseek configuration\n"
+        : "",
+  }));
   vi.mocked(desktop.configuration).mockResolvedValue(empty);
   vi.mocked(desktop.discover).mockResolvedValue([stata]);
   vi.mocked(desktop.check).mockResolvedValue({ status: "notPublished" });
@@ -356,4 +378,160 @@ it("shows no separate section without a CLI and does not run an unknown installe
   expect(await screen.findByText("Separate CLI installations")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Update manually" })).toBeNull();
   expect(desktop.updateExternal).not.toHaveBeenCalled();
+});
+it("copies the stable built-in MCP path regardless of other CLI installations", async () => {
+  const command =
+    "/Users/demo/Library/Application Support/demo/core/target/current/stata-mcp";
+  vi.mocked(desktop.externalInstalls).mockResolvedValue([localCLI]);
+  vi.mocked(desktop.agentCommand).mockResolvedValue(command);
+  const user = userEvent.setup();
+  render(<AppLayout />);
+  await user.click(nav("Agents"));
+  await user.click(await screen.findByRole("button", { name: "Copy prompt" }));
+  const prompt = await navigator.clipboard.readText();
+  expect(prompt).toContain(JSON.stringify(command));
+  expect(prompt).toContain("stdio");
+  expect(prompt).toContain("display 2 + 2");
+  expect(prompt).not.toContain(localCLI.path);
+  expect(desktop.updateExternal).not.toHaveBeenCalled();
+});
+it("never falls back to a system command if Core is missing", async () => {
+  vi.mocked(desktop.externalInstalls).mockResolvedValue([localCLI]);
+  vi.mocked(desktop.agentCommand).mockRejectedValue("coreMissing");
+  const user = userEvent.setup();
+  render(<AppLayout />);
+  await user.click(nav("Agents"));
+  expect(
+    await screen.findByText(/Could not load the bundled Core/),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Copy prompt" })).toBeNull();
+});
+
+async function agentPage(name: string) {
+  const user = userEvent.setup();
+  render(<AppLayout />);
+  await user.click(nav("Agents"));
+  const card = within(await screen.findByRole("region", { name }));
+  return { user, card };
+}
+const done = {
+  configured: true,
+  name: "stata-mcp",
+  before: null,
+  after: "new config",
+  revision: "next",
+  path: "/test",
+  diff: "",
+  cli: null,
+};
+it("previews commands and a unified diff, then applies only the Harness patch", async () => {
+  const { user, card } = await agentPage("DeepSeek Harness");
+  expect(screen.getAllByRole("button", { name: "Run" })).toHaveLength(2);
+  const toggle = card.getByRole("button", {
+    name: "Launch settings",
+    expanded: false,
+  });
+  const panel = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+  expect(panel.hidden).toBe(true);
+  await user.click(toggle);
+  expect(panel.hidden).toBe(false);
+  expect(card.getByText("-old stata-cli")).toBeTruthy();
+  expect(card.getByText("+new deepseek configuration")).toBeTruthy();
+  await user.click(toggle);
+  expect(panel.hidden).toBe(true);
+  expect(desktop.applyAgent).not.toHaveBeenCalled();
+  expect(desktop.runAgent).not.toHaveBeenCalled();
+  vi.mocked(desktop.applyAgent).mockResolvedValue(done);
+  await user.click(card.getByRole("button", { name: "Apply" }));
+  expect(desktop.applyAgent).toHaveBeenCalledExactlyOnceWith(
+    "deepseek",
+    "rev-deepseek",
+  );
+  expect(card.getByText("Configured")).toBeTruthy();
+  expect(desktop.runAgent).not.toHaveBeenCalled();
+});
+it("blocks a stale preview and requires a fresh check", async () => {
+  vi.mocked(desktop.applyAgent).mockRejectedValue("agentChanged");
+  const { user, card } = await agentPage("DeepSeek Harness");
+  await user.click(card.getByRole("button", { name: "Apply" }));
+  expect(card.queryByRole("button", { name: "Apply" })).toBeNull();
+  expect(card.getByRole("alert").textContent).toContain(
+    "configuration changed",
+  );
+  await user.click(card.getByRole("button", { name: "Refresh preview" }));
+  await user.click(
+    await card.findByRole("button", {
+      name: "Launch settings",
+      expanded: false,
+    }),
+  );
+  expect(await card.findByText("+new deepseek configuration")).toBeTruthy();
+  expect(desktop.applyAgent).toHaveBeenCalledTimes(1);
+});
+it.each([
+  ["OpenAI Codex", "codex"],
+  ["Claude Code", "claude"],
+])("streams %s output and verifies the result", async (name, id) => {
+  let finish!: () => void;
+  vi.mocked(desktop.runAgent).mockImplementation(async (_a, _r, log) => {
+    log("Writing config…");
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    return { exitCode: 0, preview: done };
+  });
+  const { user, card } = await agentPage(name);
+  await user.click(card.getByRole("button", { name: "Copy command" }));
+  expect(await navigator.clipboard.readText()).toContain(id + " mcp add");
+  expect(desktop.runAgent).not.toHaveBeenCalled();
+  await user.click(card.getByRole("button", { name: "Run" }));
+  expect(desktop.runAgent).toHaveBeenCalledExactlyOnceWith(
+    id,
+    "rev-" + id,
+    expect.any(Function),
+  );
+  expect(card.getByRole("log").textContent).toContain("Writing config");
+  expect(
+    card.getByRole("button", { name: "Running…" }).hasAttribute("disabled"),
+  ).toBe(true);
+  finish();
+  expect(await card.findByText("Configured")).toBeTruthy();
+  expect(card.getByText("exit 0")).toBeTruthy();
+  expect(desktop.applyAgent).not.toHaveBeenCalled();
+});
+it("previews troubleshooting without sharing raw output and only opens Terminal on confirmation", async () => {
+  vi.mocked(desktop.runAgent).mockImplementation(async (_a, _r, log) => {
+    log("MCP server already exists: private diagnostic detail");
+    return { exitCode: 7, preview: null };
+  });
+  vi.mocked(desktop.openAgentHelp).mockResolvedValue();
+  const { user, card } = await agentPage("Claude Code");
+  await user.click(card.getByRole("button", { name: "Run" }));
+  expect(card.getByRole("button", { name: "Retry" })).toBeTruthy();
+  await user.click(card.getByRole("button", { name: "Ask Claude Code" }));
+  expect(desktop.openAgentHelp).not.toHaveBeenCalled();
+  const prompt = card.getByText(/Help me diagnose/).textContent!;
+  expect(prompt).toContain("code 7");
+  expect(prompt).toContain("already exists");
+  expect(prompt).toContain("/test/current/stata-mcp");
+  expect(prompt).not.toContain("private diagnostic");
+  await user.click(
+    card.getByRole("button", { name: "Open in Terminal and send" }),
+  );
+  expect(desktop.openAgentHelp).toHaveBeenCalledExactlyOnceWith(
+    "claude",
+    prompt,
+  );
+});
+it("does not register over an existing entry", async () => {
+  vi.mocked(desktop.previewAgent).mockResolvedValue({
+    ...done,
+    configured: false,
+    before: "prior",
+    diff: "-prior\n+new",
+  });
+  const { card } = await agentPage("OpenAI Codex");
+  expect(card.getByText("-prior")).toBeTruthy();
+  expect(card.queryByRole("button", { name: "Run" })).toBeNull();
+  expect(card.getByRole("button", { name: "Apply" })).toBeTruthy();
 });

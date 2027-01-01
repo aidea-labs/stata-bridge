@@ -42,6 +42,7 @@
     "resources": {
       "bundled-core/": "core/",
       "../src/components/ui/LICENSE": "licenses/shadcn-ui.txt",
+      "../src/components/ui/LICENSE.lobehub": "licenses/lobehub-icons.txt",
       "../node_modules/@fontsource-variable/geist/LICENSE": "licenses/geist.txt"
     }
   },

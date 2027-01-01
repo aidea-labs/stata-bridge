@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type Installation = { path: string; name: string; usable: boolean };
 export type Configuration = {
@@ -13,6 +13,17 @@ export type ExternalInstall = {
   method: "local" | "cargo" | "dist" | "unknown";
   source: string | null;
 };
+export type Agent = "codex" | "claude" | "deepseek";
+export type AgentPreview = {
+  path: string;
+  revision: string;
+  name: string;
+  before: string | null;
+  after: string;
+  configured: boolean;
+  cli: string | null;
+  diff: string;
+};
 export type Component = "desktop" | "core";
 export type CheckResult =
   | { status: "upToDate" | "notPublished" | "unsupported" | "error" }
@@ -26,6 +37,25 @@ export const desktop = {
   externalInstalls: () => invoke<ExternalInstall[]>("external_installs"),
   updateExternal: (selected: ExternalInstall) =>
     invoke<ExternalInstall[]>("update_external", { selected }),
+  previewAgent: (agent: Agent) =>
+    invoke<AgentPreview>("preview_agent", { agent }),
+  applyAgent: (agent: Agent, revision: string) =>
+    invoke<AgentPreview>("apply_agent", { agent, revision }),
+  runAgent: (
+    agent: Agent,
+    revision: string,
+    onLine: (text: string) => void,
+  ) => {
+    const output = new Channel<string>();
+    output.onmessage = onLine;
+    return invoke<{ exitCode: number; preview: AgentPreview | null }>(
+      "run_agent",
+      { agent, revision, output },
+    );
+  },
+  openAgentHelp: (agent: Agent, prompt: string) =>
+    invoke<void>("open_agent_help", { agent, prompt }),
+  agentCommand: () => invoke<string>("agent_command"),
   coreVersion: () => invoke<string>("core_version"),
   check: (component: Component) =>
     invoke<CheckResult>(
