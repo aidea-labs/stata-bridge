@@ -7,6 +7,12 @@ export type Configuration = {
   installation: Installation | null;
   overridePath: string | null;
 };
+export type ExternalInstall = {
+  path: string;
+  version: string | null;
+  method: "local" | "cargo" | "dist" | "unknown";
+  source: string | null;
+};
 export type Component = "desktop" | "core";
 export type CheckResult =
   | { status: "upToDate" | "notPublished" | "unsupported" | "error" }
@@ -17,6 +23,9 @@ export const desktop = {
   discover: () => invoke<Installation[]>("discover_stata"),
   select: (path: string | null) =>
     invoke<Configuration>("select_stata", { path }),
+  externalInstalls: () => invoke<ExternalInstall[]>("external_installs"),
+  updateExternal: (selected: ExternalInstall) =>
+    invoke<ExternalInstall[]>("update_external", { selected }),
   coreVersion: () => invoke<string>("core_version"),
   check: (component: Component) =>
     invoke<CheckResult>(

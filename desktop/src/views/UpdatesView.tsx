@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Download,
@@ -8,8 +8,8 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { SettingsPage } from "@/components/common/SettingsPage";
-import { desktop } from "@/lib/desktop";
+import { SettingsPage, PathText } from "@/components/common/SettingsPage";
+import { desktop, type ExternalInstall } from "@/lib/desktop";
 import { useText } from "@/lib/language";
 import type { useUpdates } from "@/hooks/useUpdates";
 import { version } from "../../package.json";
@@ -150,6 +150,97 @@ function UpdateCard({
   );
 }
 
+function ExternalUpdates({ updates }: { updates: Updates }) {
+  const t = useText();
+  const { items, progress, update } = updates.external;
+  const [selected, setSelected] = useState<ExternalInstall>();
+  const confirmation = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selected) confirmation.current?.scrollIntoView?.({ block: "nearest" });
+  }, [selected]);
+  if (updates.external.scanFailed)
+    return <p role="alert">{t.externalScanFailed}</p>;
+  if (!items.length) return null;
+  return (
+    <section aria-label={t.external} className="space-y-3 pt-2">
+      <h2 className="text-heading">{t.external}</h2>
+      <p className="text-label text-muted-foreground">{t.externalHint}</p>
+      <div className="divide-y divide-sidebar-border rounded-xl border border-sidebar-border">
+        {items.map((item) => {
+          const active = selected === item;
+          const status =
+            progress?.path === item.path ? progress.status : undefined;
+          return (
+            <div className="space-y-3 px-5 py-4" key={item.path}>
+              <div className="flex items-center justify-between gap-4">
+                <div className="min-w-0 space-y-1">
+                  <div className="font-medium">
+                    stata-cli{" "}
+                    {item.version && (
+                      <span className="text-caption text-muted-foreground">
+                        v{item.version}
+                      </span>
+                    )}
+                  </div>
+                  <PathText path={item.path} />
+                </div>
+                {item.method !== "unknown" && !active && (
+                  <Button
+                    disabled={updates.installing}
+                    onClick={() => setSelected(item)}
+                  >
+                    {status === "externalBusy" ? t.externalBusy : t.manual}
+                  </Button>
+                )}
+              </div>
+              {item.method === "unknown" && (
+                <p className="text-label text-muted-foreground">
+                  {t.unknownAction}
+                </p>
+              )}
+              {active && (
+                <div
+                  ref={confirmation}
+                  className="scroll-mb-6 space-y-2 text-label"
+                >
+                  <p>
+                    {item.method === "local"
+                      ? t.localAction
+                      : item.method === "cargo"
+                        ? t.cargoAction
+                        : t.distAction}
+                  </p>
+                  {item.source && <PathText path={item.source} />}
+                  <div className="flex justify-end gap-2">
+                    <Button onClick={() => setSelected(undefined)}>
+                      {t.cancel}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      disabled={updates.installing}
+                      onClick={() => {
+                        setSelected(undefined);
+                        void update(item);
+                      }}
+                    >
+                      {t.confirmUpdate}
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {!active && status && status !== "externalBusy" && (
+                <p role="status" className="text-label">
+                  {t[status]}
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 export function UpdatesView({ updates }: { updates: Updates }) {
   return (
     <SettingsPage title={useText().updates}>
@@ -164,6 +255,7 @@ export function UpdatesView({ updates }: { updates: Updates }) {
           current={updates.coreVersion}
           installing={updates.installing}
         />
+        <ExternalUpdates updates={updates} />
       </div>
     </SettingsPage>
   );

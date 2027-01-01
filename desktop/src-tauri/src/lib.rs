@@ -18,6 +18,8 @@ pub fn run() {
             updates::check_desktop_update,
             updates::open_releases,
             updates::core::core_version,
+            updates::external::external_installs,
+            updates::external::update_external,
             updates::core::check_core_update,
             updates::install_update,
         ])

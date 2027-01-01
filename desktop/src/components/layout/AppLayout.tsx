@@ -41,7 +41,7 @@ export function AppLayout() {
 
   const preferences = usePreferences();
   const t = useLanguage(preferences.language);
-  const updates = useUpdates(preferences.autoCheck);
+  const updates = useUpdates(preferences.autoCheck, active === "updates");
   const [fromSettings, setFromSettings] = useState(false);
   function select(id: ViewId) {
     setFromSettings(false);

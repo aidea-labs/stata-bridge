@@ -31,12 +31,15 @@ vi.mock("../src/lib/desktop", () => ({
     select: vi.fn(),
     check: vi.fn(),
     coreVersion: vi.fn(),
+    externalInstalls: vi.fn(),
+    updateExternal: vi.fn(),
     install: vi.fn(),
     releases: vi.fn(),
   },
 }));
 beforeEach(() => {
   vi.mocked(desktop.coreVersion).mockResolvedValue("1.0.0");
+  vi.mocked(desktop.externalInstalls).mockResolvedValue([]);
   vi.mocked(desktop.configuration).mockResolvedValue(empty);
   vi.mocked(desktop.discover).mockResolvedValue([stata]);
   vi.mocked(desktop.check).mockResolvedValue({ status: "notPublished" });
@@ -310,4 +313,47 @@ it("preserves a running install across navigation and blocks competing installs"
   finish();
   await screen.findByText(/New sessions/);
   expect(appButton.hasAttribute("disabled")).toBe(false);
+});
+
+const localCLI = {
+  method: "local" as const,
+  path: "/Users/demo/.cargo/bin/stata-cli",
+  version: "0.1.0",
+  source: "/Users/demo/Code/stata bridge",
+};
+it("only updates the separate CLI after manual confirmation", async () => {
+  vi.mocked(desktop.externalInstalls).mockResolvedValue([localCLI]);
+  vi.mocked(desktop.updateExternal).mockResolvedValue([
+    { ...localCLI, version: "1.0.1" },
+  ]);
+  const user = userEvent.setup();
+  render(<AppLayout />);
+  await user.click(nav("Updates"));
+  expect(screen.getByTitle(localCLI.path)).toBeTruthy();
+  expect(desktop.check).toHaveBeenCalledTimes(2);
+  expect(desktop.updateExternal).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Update manually" }));
+  expect(screen.getByTitle(localCLI.source)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(desktop.updateExternal).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Update manually" }));
+  await user.click(screen.getByRole("button", { name: "Confirm update" }));
+  expect(desktop.updateExternal).toHaveBeenCalledExactlyOnceWith(localCLI);
+  expect(desktop.install).not.toHaveBeenCalled();
+  expect(screen.getByText("v1.0.1")).toBeTruthy();
+  expect(screen.getByText("v1.0.0")).toBeTruthy();
+});
+it("shows no separate section without a CLI and does not run an unknown installer", async () => {
+  const user = userEvent.setup();
+  render(<AppLayout />);
+  await user.click(nav("Updates"));
+  expect(screen.queryByText("Separate CLI installations")).toBeNull();
+  vi.mocked(desktop.externalInstalls).mockResolvedValue([
+    { ...localCLI, method: "unknown", source: null },
+  ]);
+  await user.click(nav("Home"));
+  await user.click(nav("Updates"));
+  expect(await screen.findByText("Separate CLI installations")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Update manually" })).toBeNull();
+  expect(desktop.updateExternal).not.toHaveBeenCalled();
 });

@@ -1,4 +1,5 @@
 pub mod core;
+pub mod external;
 use reqwest::{Client, StatusCode};
 use semver::Version;
 use serde::Serialize;
@@ -172,6 +173,15 @@ pub enum Component {
 
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 struct InstallGuard;
+impl InstallGuard {
+    fn acquire() -> Result<Self, &'static str> {
+        if INSTALLING.swap(true, Ordering::Acquire) {
+            Err("busy")
+        } else {
+            Ok(Self)
+        }
+    }
+}
 impl Drop for InstallGuard {
     fn drop(&mut self) {
         INSTALLING.store(false, Ordering::Release);
@@ -184,10 +194,7 @@ pub async fn install_update(
     component: Component,
     version: String,
 ) -> Result<(), &'static str> {
-    if INSTALLING.swap(true, Ordering::Acquire) {
-        return Err("busy");
-    }
-    let _guard = InstallGuard;
+    let _guard = InstallGuard::acquire()?;
     match component {
         Component::Desktop => install_desktop(&app, &version).await,
         Component::Core => core::install(core::root(&app)?, &version).await,

@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { desktop, type CheckResult, type Component } from "@/lib/desktop";
+import {
+  desktop,
+  type CheckResult,
+  type Component,
+  type ExternalInstall,
+} from "@/lib/desktop";
 
 type UpdateState =
   | CheckResult
@@ -51,7 +56,59 @@ function useComponentUpdate(component: Component) {
   return { component, result, check, install };
 }
 
-export function useUpdates(autoCheck: boolean) {
+function useExternalInstalls(updatesOpen: boolean) {
+  const [items, setItems] = useState<ExternalInstall[]>([]);
+  const [progress, setProgress] = useState<{
+    path: string;
+    status:
+      | "externalBusy"
+      | "externalDone"
+      | "externalError"
+      | "externalChanged";
+  }>();
+  const running = useRef(false);
+  const [scanFailed, setScanFailed] = useState(false);
+  useEffect(() => {
+    if (running.current) return;
+    let active = true;
+    desktop
+      .externalInstalls()
+      .then((list) => {
+        if (active && !running.current) {
+          setItems(list);
+          setScanFailed(false);
+        }
+      })
+      .catch(() => {
+        if (active) setScanFailed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [updatesOpen]);
+  async function update(selected: ExternalInstall) {
+    if (running.current) return;
+    running.current = true;
+    const path = selected.path;
+    setProgress({ path, status: "externalBusy" });
+    try {
+      setItems(await desktop.updateExternal(selected));
+      setProgress({ path, status: "externalDone" });
+    } catch (error) {
+      setProgress({
+        path,
+        status:
+          error === "releaseChanged" ? "externalChanged" : "externalError",
+      });
+    } finally {
+      running.current = false;
+    }
+  }
+  return { items, progress, update, scanFailed };
+}
+
+export function useUpdates(autoCheck: boolean, updatesOpen: boolean) {
+  const external = useExternalInstalls(updatesOpen);
   const app = useComponentUpdate("desktop");
   const core = useComponentUpdate("core");
   const [dismissed, setDismissed] = useState(false);
@@ -88,11 +145,14 @@ export function useUpdates(autoCheck: boolean) {
   return {
     app,
     core,
+    external,
     coreVersion,
     available,
     dismissed,
     dismiss: () => setDismissed(true),
     installing:
-      app.result.status === "installing" || core.result.status === "installing",
+      external.progress?.status === "externalBusy" ||
+      app.result.status === "installing" ||
+      core.result.status === "installing",
   };
 }

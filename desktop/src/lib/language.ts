@@ -63,6 +63,24 @@ const en = {
   desktopHint:
     "The desktop app and its built-in settings and discovery features.",
   coreHint: "Built-in CLI, MCP server and worker used by Desktop and agents.",
+  external: "Separate CLI installations",
+  externalScanFailed: "Could not read local CLI installations.",
+  externalHint:
+    "Only updated on request. Desktop and agents use the built-in Core.",
+  manual: "Update manually",
+  confirmUpdate: "Confirm update",
+  cancel: "Cancel",
+  externalBusy: "Updating…",
+  externalDone: "Update command completed.",
+  externalError:
+    "Could not update this installation. Check its source and permissions.",
+  externalChanged: "Installation changed. Reopen Updates to refresh.",
+  localAction:
+    "Rebuild from the local source below, including uncommitted changes. This will not pull new code.",
+  cargoAction:
+    "Install stata-bridge from crates.io using Cargo in this installation directory.",
+  distAction: "Run the stata-bridge-update tool installed alongside this CLI.",
+  unknownAction: "Use the original installer to update this copy.",
   coreAvailable: "Core update available",
   coreCurrent: "Core is up to date.",
   coreMissing:
@@ -136,6 +154,21 @@ const zh: typeof en = {
   openError: "无法打开 GitHub。",
   desktopHint: "桌面应用，包含设置和 Stata 发现功能。",
   coreHint: "桌面应用和智能体使用的内置命令行工具、MCP 服务和 Worker。",
+  external: "独立安装的命令行工具",
+  externalScanFailed: "无法读取本机的独立安装信息。",
+  externalHint: "仅手动更新。桌面应用和智能体始终使用内置 Core。",
+  manual: "手动更新",
+  confirmUpdate: "确认更新",
+  cancel: "取消",
+  externalBusy: "正在更新…",
+  externalDone: "更新命令已完成。",
+  externalError: "更新失败，请检查安装来源和写入权限。",
+  externalChanged: "安装信息已改变，请重新进入更新页刷新。",
+  localAction:
+    "将从下方本地源码重新编译安装，包含未提交的修改，不会拉取远端代码。",
+  cargoAction: "将使用 Cargo 从 crates.io 更新这个目录下的 stata-bridge。",
+  distAction: "将运行这份 CLI 同目录下的 stata-bridge-update。",
+  unknownAction: "请使用原安装工具更新此版本。",
   coreAvailable: "有新的内核版本",
   coreCurrent: "内核已是最新版本。",
   coreMissing: "无法读取内置内核，请重新安装桌面应用。",
