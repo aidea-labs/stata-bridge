@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -9,11 +10,21 @@ use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::json;
 use tokio::{process::Command, time::timeout};
 
-fn isolated(home: &Path) -> Command {
-    isolated_binary(home, env!("CARGO_BIN_EXE_stata-mcp"))
+fn test_binary(name: &str, cargo_path: &str) -> PathBuf {
+    // Native tests can be run on a machine other than the build host.
+    std::env::var_os("STATA_TEST_BINARY_DIR")
+        .map(|dir| PathBuf::from(dir).join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        .unwrap_or_else(|| PathBuf::from(cargo_path))
 }
 
-fn isolated_binary(home: &Path, executable: &str) -> Command {
+fn isolated(home: &Path) -> Command {
+    isolated_binary(
+        home,
+        test_binary("stata-mcp", env!("CARGO_BIN_EXE_stata-mcp")),
+    )
+}
+
+fn isolated_binary(home: &Path, executable: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(executable);
     command
         .env("HOME", home)
@@ -32,7 +43,10 @@ async fn cli_mcp_server_accepts_default_and_explicit_stdio()
     let home = tempfile::tempdir()?;
     let app = mock_installation(home.path());
     let cli = || {
-        let mut command = isolated_binary(home.path(), env!("CARGO_BIN_EXE_stata-cli"));
+        let mut command = isolated_binary(
+            home.path(),
+            test_binary("stata-cli", env!("CARGO_BIN_EXE_stata-cli")),
+        );
         command.arg("mcp-server").env("STATA_APP_PATH", &app);
         command
     };
@@ -75,6 +89,7 @@ async fn cli_mcp_server_accepts_default_and_explicit_stdio()
 }
 
 // Discovery only: these files must never be loaded into a worker.
+#[cfg(unix)]
 fn mock_installation(home: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let app = home.join("Applications/StataMP.app");
@@ -94,6 +109,18 @@ fn mock_installation(home: &Path) -> PathBuf {
     )
     .unwrap();
     if cfg!(target_os = "macos") { app } else { exe }
+}
+
+#[cfg(windows)]
+fn mock_installation(home: &Path) -> PathBuf {
+    let directory = home.join("Stata 数据 with spaces");
+    fs::create_dir_all(&directory).unwrap();
+    let executable = directory.join("StataMP-64.exe");
+    // Use an ordinary executable to exercise PE validation without Stata.
+    fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    fs::write(directory.join("isstata.195"), "").unwrap();
+    fs::write(directory.join("mp-64.dll"), "").unwrap();
+    executable
 }
 
 #[tokio::test]
@@ -125,8 +152,13 @@ async fn help_reads_local_documents_without_a_worker() -> Result<(), Box<dyn std
         "{pstd}{cmd:Local help fragment}{p_end}\n",
     )?;
 
-    let binary = directory.path().join("stata-mcp");
-    fs::copy(env!("CARGO_BIN_EXE_stata-mcp"), &binary)?;
+    let binary = directory
+        .path()
+        .join(format!("stata-mcp{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(
+        test_binary("stata-mcp", env!("CARGO_BIN_EXE_stata-mcp")),
+        &binary,
+    )?;
     let mut server = Command::new(binary)
         .env("STATA_APP_PATH", app)
         .env("S_ADO", "BASE")
@@ -296,6 +328,7 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
     .await?
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn history_write_failure_preserves_the_worker_result()
 -> Result<(), Box<dyn std::error::Error>> {

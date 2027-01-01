@@ -1,13 +1,13 @@
 use super::log::SessionLog;
 use super::{ExportFormat, Result, RunInterrupt, RunStatus, export::write_dofile};
 use crate::discovery::StataInstallation;
+use crate::fs_security;
 use crate::graphics::{GraphBatch, GraphStore, store};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    fs,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -303,19 +303,17 @@ impl GraphStore {
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("Expected a database file"))?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-        // SQLite derives WAL/SHM permissions from the database file. Create it
-        // privately before opening SQLite, without changing the process umask.
+        fs_security::create_private_dirs(parent)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("Invalid database file name"))?;
+        #[cfg(windows)]
+        fs_security::validate_database_files(&fs::canonicalize(parent)?.join(name))?;
+        // Create the file privately before opening SQLite, without changing
+        // the process umask. On Windows the parent also protects sidecars.
         // Never open then close an existing DB outside SQLite: a plain close
         // would release this process's POSIX locks on another live connection.
-        let created = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path);
+        let created = fs_security::new_database_file(&path);
         match created {
             Ok(file) => drop(file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -325,9 +323,6 @@ impl GraphStore {
             }
             Err(e) => return Err(e.into()),
         }
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("Invalid database file name"))?;
         let path = fs::canonicalize(parent)?.join(name);
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let db = Connection::open_with_flags(path, flags)?;
@@ -650,6 +645,7 @@ impl History {
 mod tests {
     use super::*;
     use crate::StataGraph;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -818,17 +814,22 @@ mod tests {
         let path = root.path().join(".stata-bridge/worker.db");
         let mut first = History::open(&path).unwrap();
         let mut second = History::open(&path).unwrap();
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
-        assert_eq!(
-            path.parent()
-                .unwrap()
-                .metadata()
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o077,
-            0
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(
+                path.parent()
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+        #[cfg(windows)]
+        fs_security::validate_database_files(&path).unwrap();
         assert_ne!(first.session, second.session);
         first.begin("do long.do", true, None, || Ok(())).unwrap();
         first.append("text", "running").unwrap();
@@ -850,5 +851,26 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(statuses, ["Done", "Interrupt"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_lock_cannot_replace_or_reinitialize_a_history() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("项目 history").join("worker.db");
+        drop(History::open(&path).unwrap());
+        let before = fs::read(&path).unwrap();
+        let exclusive = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(History::open(&path).is_err());
+        drop(exclusive);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(History::open(&path).unwrap());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
