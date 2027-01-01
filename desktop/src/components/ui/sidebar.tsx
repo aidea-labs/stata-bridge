@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { PanelLeft } from "lucide-react";
+import { useText } from "@/lib/language";
 import { cn } from "@/lib/utils";
 import {
   Tooltip,
@@ -179,7 +180,8 @@ const control =
 
 export function SidebarTrigger() {
   const { open, toggleSidebar } = useSidebar();
-  const label = open ? "Collapse sidebar" : "Expand sidebar";
+  const t = useText();
+  const label = open ? t.collapse : t.expand;
 
   return (
     <Tooltip>

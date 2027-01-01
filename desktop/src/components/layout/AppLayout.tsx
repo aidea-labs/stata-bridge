@@ -6,10 +6,14 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar";
 import { views, type ViewId } from "@/views";
+import { LanguageContext, useLanguage, useText } from "@/lib/language";
+import { usePreferences } from "@/hooks/usePreferences";
+import { DiscoveryView } from "@/views/DiscoveryView";
+import { SettingsView } from "@/views/SettingsView";
 import { AppSidebar } from "./AppSidebar";
 
 function ViewHeader({ active }: { active: ViewId }) {
-  const { group, label } = views[active];
+  const t = useText();
 
   return (
     <header
@@ -19,12 +23,12 @@ function ViewHeader({ active }: { active: ViewId }) {
       <SidebarTrigger />
       <span aria-hidden="true" className="mr-2 h-4 w-px bg-sidebar-border" />
       <div className="flex items-center gap-2.5">
-        <span className="text-muted-foreground">{group}</span>
+        <span className="text-muted-foreground">{t[views[active].group]}</span>
         <ChevronRight
           aria-hidden="true"
           className="size-3.5 text-muted-foreground"
         />
-        <span>{label}</span>
+        <span>{t[active]}</span>
       </div>
     </header>
   );
@@ -33,17 +37,41 @@ function ViewHeader({ active }: { active: ViewId }) {
 export function AppLayout() {
   const [active, setActive] = useState<ViewId>("home");
 
+  const preferences = usePreferences();
+  const t = useLanguage(preferences.language);
+  const [fromSettings, setFromSettings] = useState(false);
+  function select(id: ViewId) {
+    setFromSettings(false);
+    setActive(id);
+  }
+  function changeStata() {
+    setFromSettings(true);
+    setActive("discovery");
+  }
+
   return (
-    <SidebarProvider>
-      <AppSidebar active={active} onSelect={setActive} />
-      <div className="flex min-w-0 flex-1 flex-col">
-        <ViewHeader active={active} />
-        <SidebarInset
-          key={active}
-          data-view={active}
-          aria-label={views[active].label}
-        />
-      </div>
-    </SidebarProvider>
+    <LanguageContext.Provider value={t}>
+      <SidebarProvider>
+        <AppSidebar active={active} onSelect={select} />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <ViewHeader active={active} />
+          <SidebarInset key={active} data-view={active} aria-label={t[active]}>
+            {active === "settings" && (
+              <SettingsView
+                preferences={preferences}
+                changeStata={changeStata}
+              />
+            )}
+            {active === "discovery" && (
+              <DiscoveryView
+                returnToSettings={
+                  fromSettings ? () => select("settings") : undefined
+                }
+              />
+            )}
+          </SidebarInset>
+        </div>
+      </SidebarProvider>
+    </LanguageContext.Provider>
   );
 }

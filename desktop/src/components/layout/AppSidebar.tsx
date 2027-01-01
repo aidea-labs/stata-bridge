@@ -9,6 +9,7 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { groupItems, views, type ViewGroup, type ViewId } from "@/views";
+import { useText } from "@/lib/language";
 import logo from "../../../src-tauri/icons/icon.png";
 
 type NavigationProps = {
@@ -21,14 +22,15 @@ function NavigationGroup({
   active,
   onSelect,
 }: NavigationProps & { group: ViewGroup }) {
+  const t = useText();
   return (
-    <SidebarMenu label={group}>
+    <SidebarMenu label={t[group]}>
       {groupItems(group).map((id) => {
-        const { label, icon: Icon } = views[id];
+        const { icon: Icon } = views[id];
         return (
           <li key={id}>
             <SidebarMenuButton
-              label={label}
+              label={t[id]}
               isActive={id === active}
               onClick={() => onSelect(id)}
             >
@@ -43,6 +45,7 @@ function NavigationGroup({
 
 export function AppSidebar(props: NavigationProps) {
   const { open } = useSidebar();
+  const t = useText();
   const hasWindowControls = navigator.platform.startsWith("Mac");
 
   return (
@@ -66,7 +69,7 @@ export function AppSidebar(props: NavigationProps) {
           </div>
         )}
       </SidebarHeader>
-      <nav aria-label="Main" className="flex min-h-0 flex-1 flex-col">
+      <nav aria-label={t.main} className="flex min-h-0 flex-1 flex-col">
         <SidebarContent>
           <NavigationGroup group="Workspace" {...props} />
         </SidebarContent>

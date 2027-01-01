@@ -13,6 +13,10 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+stata-bridge = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml_edit = "0.25"
 
 [profile.release]
 codegen-units = 1

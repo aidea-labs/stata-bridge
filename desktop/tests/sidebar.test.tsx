@@ -21,7 +21,7 @@ function button(name: string) {
   return screen.getByRole("button", { name });
 }
 
-it("shows one empty view per destination and keeps the selected page when collapsed", async () => {
+it("shows one view per destination and keeps the selected page when collapsed", async () => {
   const user = userEvent.setup();
   render(<AppLayout />);
   const nav = screen.getByRole("navigation");
@@ -29,7 +29,9 @@ it("shows one empty view per destination and keeps the selected page when collap
   expect(button("Home").getAttribute("aria-current")).toBe("page");
   for (const name of ["Discovery", "Agents", "Updates", "Settings", "Home"]) {
     await user.click(button(name));
-    expect(screen.getByRole("main", { name }).childElementCount).toBe(0);
+    expect(screen.getByRole("main", { name }).dataset.view).toBe(
+      name.toLowerCase(),
+    );
     expect(within(nav).getAllByRole("button", { current: "page" })).toEqual([
       button(name),
     ]);
@@ -96,7 +98,7 @@ it("keeps the toggle in the content header and follows the active group", async 
   expect(
     within(header).getByRole("button", { name: "Expand sidebar" }),
   ).toBeTruthy();
-  expect(screen.getByRole("main").childNodes).toHaveLength(0);
+  expect(screen.getByRole("main").dataset.view).toBe("settings");
 });
 
 it.each(["MacIntel", "Linux x86_64"])(
