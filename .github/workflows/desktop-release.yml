@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [feat/desktop]
-    tags: ['desktop-v*']
+    tags: ['desktop-v*', 'desktop-sign-test-*']
     paths:
       - '.github/workflows/desktop-release.yml'
       - 'desktop/**'
@@ -20,12 +20,15 @@ jobs:
   macos:
     name: macOS / ${{ matrix.arch }}
     runs-on: macos-15
+    # Only the two push tag patterns above may enter the signing environment.
+    environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'desktop-signing' || 'desktop-preview' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         arch: [aarch64, x86_64]
     env:
+      SIGN: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
       RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') }}
       TARGET: ${{ matrix.arch }}-apple-darwin
     steps:
@@ -55,7 +58,7 @@ jobs:
           pnpm test
 
       - name: Build preview without release credentials
-        if: env.RELEASE != 'true'
+        if: env.SIGN != 'true'
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1
         env:
           APPLE_SIGNING_IDENTITY: '-'
@@ -64,15 +67,26 @@ jobs:
           tauriScript: pnpm tauri
           args: --target ${{ env.TARGET }} --bundles app,dmg
 
+      - name: Check signing and notarization credentials
+        if: env.SIGN == 'true'
+        env:
+          HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' }}
+          HAS_NOTARY: ${{ secrets.NOTARY_APPLE_ID != '' && secrets.NOTARY_APP_PASSWORD != '' }}
+          HAS_UPDATER: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD != '' }}
+        run: |
+          [[ "$HAS_CERT" == true ]] || { echo "::error::Missing Developer ID credentials"; exit 1; }
+          [[ "$HAS_NOTARY" == true ]] || { echo "::error::Missing Apple notarization credentials"; exit 1; }
+          [[ "$HAS_UPDATER" == true ]] || { echo "::error::Missing Tauri updater credentials"; exit 1; }
+
       - name: Import Developer ID into a temporary keychain
-        if: env.RELEASE == 'true'
+        if: env.SIGN == 'true'
         id: certificate
         uses: Apple-Actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
         with:
           p12-file-base64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           p12-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
       - name: Select exactly one Developer ID Application certificate
-        if: env.RELEASE == 'true'
+        if: env.SIGN == 'true'
         env:
           IDENTITIES: ${{ steps.certificate.outputs.identities }}
         run: |
@@ -81,7 +95,7 @@ jobs:
           echo "APPLE_TEAM_ID=$(sed -E 's/^.*\(([A-Z0-9]+)\)$/\1/' <<<"$identity")" >> "$GITHUB_ENV"
 
       - name: Sign and notarize the app and sign its updater archive
-        if: env.RELEASE == 'true'
+        if: env.SIGN == 'true'
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1
         env:
           APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
@@ -109,23 +123,37 @@ jobs:
           for binary in "$app/Contents/MacOS/stata-bridge-desktop" "$app/Contents/Resources/core/"stata-{cli,mcp,worker}; do
             test -x "$binary"
             lipo "$binary" -verify_arch "$cpu"
-            if [[ "$RELEASE" == true ]]; then
+            if [[ "$SIGN" == true ]]; then
               codesign --verify --strict "$binary"
-              codesign -dv --verbose=4 "$binary" 2>&1 | grep -Fx "TeamIdentifier=$APPLE_TEAM_ID"
+              signature=$(codesign -dv --verbose=4 "$binary" 2>&1)
+              grep -Fx "TeamIdentifier=$APPLE_TEAM_ID" <<<"$signature"
+              grep -q '^Timestamp=' <<<"$signature"
+              grep -q '^CodeDirectory .*runtime' <<<"$signature"
+              # Only the worker loads StataCorp's separately signed library.
+              entitlements=$(codesign -d --entitlements - --xml "$binary" 2>/dev/null)
+              if [[ "$binary" == */stata-worker ]]; then
+                test "$(plutil -convert json -o - - <<<"$entitlements" |
+                  jq -r '."com.apple.security.cs.disable-library-validation"')" = true
+              elif grep -q 'com.apple.security.cs.disable-library-validation' <<<"$entitlements"; then
+                echo "::error::Unexpected library validation exception on $binary"
+                exit 1
+              fi
             fi
           done
           mkdir -p out
           cp "$image" "out/Stata-Bridge-Desktop_${VERSION}_${arch}.dmg"
-          if [[ "$RELEASE" == true ]]; then
+          if [[ "$SIGN" == true ]]; then
             xcrun stapler validate "$app"
+            syspolicy_check distribution "$app"
             codesign --verify --strict "$image"
+            codesign -dv --verbose=4 "$image" 2>&1 | grep -Fx "TeamIdentifier=$APPLE_TEAM_ID"
             test -s "$app.tar.gz.sig"
             cp "$app.tar.gz" "out/$arch.app.tar.gz"
             cp "$app.tar.gz.sig" "out/$arch.app.tar.gz.sig"
           fi
 
       - name: Notarize and staple the DMG
-        if: env.RELEASE == 'true'
+        if: env.SIGN == 'true'
         working-directory: desktop/out
         env:
           NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
@@ -140,7 +168,10 @@ jobs:
           xcrun stapler validate ./*.dmg
           spctl --assess --type open --context context:primary-signature --verbose=4 ./*.dmg
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Signing tests run all checks, but never distribute the signed binaries.
+      - name: Upload preview or release artifacts
+        if: env.SIGN != 'true' || env.RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-macos-${{ matrix.arch }}
           path: desktop/out/
