@@ -31,9 +31,29 @@ execFileSync(
 );
 
 for (const name of ["stata-cli", "stata-mcp", "stata-worker"]) {
-  copyFileSync(
-    join(target_directory, target ?? "", "release", name),
-    join(dest, name),
-  );
+  const binary = join(dest, name);
+  copyFileSync(join(target_directory, target ?? "", "release", name), binary);
+
+  // Tauri copies these as resources. Sign the copies before it seals the app.
+  const identity = process.env.APPLE_SIGNING_IDENTITY;
+  if (process.platform === "darwin" && identity && identity !== "-") {
+    const options = [
+      "--force",
+      "--sign",
+      identity,
+      "--timestamp",
+      "--options",
+      "runtime",
+    ];
+    if (name === "stata-worker") {
+      options.push(
+        "--entitlements",
+        join(dest, "../worker.entitlements.plist"),
+      );
+    }
+    execFileSync("/usr/bin/codesign", [...options, binary], {
+      stdio: "inherit",
+    });
+  }
 }
 writeFileSync(join(dest, "version"), version);

@@ -1,0 +1,189 @@
+name: Desktop release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/desktop]
+    tags: ['desktop-v*']
+    paths:
+      - '.github/workflows/desktop-release.yml'
+      - 'desktop/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref_type == 'tag' && 'publish' || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    name: macOS / ${{ matrix.arch }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
+    env:
+      RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') }}
+      TARGET: ${{ matrix.arch }}-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '12.21.0'
+          package_json_file: desktop/package.json
+      - name: Check Desktop version and prepare dependencies
+        working-directory: desktop
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          test "$version" = "$(node -p "require('./package.json').version")"
+          test "$version" = "$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 --locked | jq -r '.packages[0].version')"
+          if [[ "$RELEASE" == true ]]; then
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            test "$GITHUB_REF_NAME" = "desktop-v$version"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          rustup target add "$TARGET"
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      - name: Build preview without release credentials
+        if: env.RELEASE != 'true'
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+        with:
+          projectPath: desktop
+          tauriScript: pnpm tauri
+          args: --target ${{ env.TARGET }} --bundles app,dmg
+
+      - name: Import Developer ID into a temporary keychain
+        if: env.RELEASE == 'true'
+        id: certificate
+        uses: Apple-Actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
+        with:
+          p12-file-base64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          p12-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      - name: Select exactly one Developer ID Application certificate
+        if: env.RELEASE == 'true'
+        env:
+          IDENTITIES: ${{ steps.certificate.outputs.identities }}
+        run: |
+          identity=$(jq -er '[.[] | select(.name | startswith("Developer ID Application: "))] | select(length == 1) | .[0].name' <<<"$IDENTITIES")
+          echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "APPLE_TEAM_ID=$(sed -E 's/^.*\(([A-Z0-9]+)\)$/\1/' <<<"$identity")" >> "$GITHUB_ENV"
+
+      - name: Sign and notarize the app and sign its updater archive
+        if: env.RELEASE == 'true'
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1
+        env:
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.NOTARY_APP_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: desktop
+          tauriScript: pnpm tauri
+          args: --target ${{ env.TARGET }} --bundles app,dmg --config src-tauri/tauri.updater.conf.json
+          retryAttempts: 0
+
+      - name: Verify the app, Core architecture and disk image
+        working-directory: desktop
+        run: |
+          bundle="src-tauri/target/$TARGET/release/bundle"
+          app="$bundle/macos/Stata Bridge Desktop.app"
+          images=("$bundle"/dmg/*.dmg)
+          test "${#images[@]}" -eq 1
+          image="${images[0]}"
+          hdiutil verify "$image"
+          codesign --verify --strict --deep "$app"
+          arch="${TARGET%%-*}"
+          cpu="${arch/aarch64/arm64}"
+          for binary in "$app/Contents/MacOS/stata-bridge-desktop" "$app/Contents/Resources/core/"stata-{cli,mcp,worker}; do
+            test -x "$binary"
+            lipo "$binary" -verify_arch "$cpu"
+            if [[ "$RELEASE" == true ]]; then
+              codesign --verify --strict "$binary"
+              codesign -dv --verbose=4 "$binary" 2>&1 | grep -Fx "TeamIdentifier=$APPLE_TEAM_ID"
+            fi
+          done
+          mkdir -p out
+          cp "$image" "out/Stata-Bridge-Desktop_${VERSION}_${arch}.dmg"
+          if [[ "$RELEASE" == true ]]; then
+            xcrun stapler validate "$app"
+            codesign --verify --strict "$image"
+            test -s "$app.tar.gz.sig"
+            cp "$app.tar.gz" "out/$arch.app.tar.gz"
+            cp "$app.tar.gz.sig" "out/$arch.app.tar.gz.sig"
+          fi
+
+      - name: Notarize and staple the DMG
+        if: env.RELEASE == 'true'
+        working-directory: desktop/out
+        env:
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_APP_PASSWORD: ${{ secrets.NOTARY_APP_PASSWORD }}
+        run: |
+          result=$(xcrun notarytool submit ./*.dmg --apple-id "$NOTARY_APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" --password "$NOTARY_APP_PASSWORD" \
+            --wait --timeout 45m --output-format json)
+          jq '{id, status, message}' <<<"$result"
+          jq -e '.status == "Accepted"' <<<"$result" >/dev/null
+          xcrun stapler staple ./*.dmg
+          xcrun stapler validate ./*.dmg
+          spctl --assess --type open --context context:primary-signature --verbose=4 ./*.dmg
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-macos-${{ matrix.arch }}
+          path: desktop/out/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: macos
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-macos-*
+          path: desktop/out/
+          merge-multiple: true
+      - name: Assemble the update manifest
+        working-directory: desktop
+        run: |
+          node scripts/update-manifest.mjs darwin-aarch64=out/aarch64.app.tar.gz darwin-x86_64=out/x86_64.app.tar.gz
+      - name: Publish Desktop without changing the Core latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#desktop-v}
+          assets="desktop/src-tauri/target/desktop-update/$version"
+          for arch in aarch64 x86_64; do
+            test -s "desktop/out/Stata-Bridge-Desktop_${version}_${arch}.dmg"
+            test -s "$assets/stata-bridge-desktop-$version-darwin-$arch.app.tar.gz"
+          done
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
+            --title "Stata Bridge Desktop $version" \
+            --notes "macOS: choose aarch64 for Apple silicon or x86_64 for Intel. Open the DMG and drag Stata Bridge Desktop into Applications." \
+            desktop/out/*.dmg "$assets"/*.app.tar.gz "$assets/latest.json"
+          # Existing Desktop clients poll this stable URL. Only the small index moves.
+          if gh release view desktop-latest >/dev/null 2>&1; then
+            gh release upload desktop-latest "$assets/latest.json" --clobber
+          else
+            gh release create desktop-latest --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Desktop automatic updates" --notes "Update metadata for Stata Bridge Desktop." "$assets/latest.json"
+          fi

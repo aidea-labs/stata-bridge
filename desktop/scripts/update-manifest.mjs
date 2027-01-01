@@ -8,6 +8,11 @@ const { version, plugins } = JSON.parse(
   readFileSync(join(base, "tauri.conf.json"), "utf8"),
 );
 const output = join(base, "target", "desktop-update", version);
+// The feed URL stays stable, while each package belongs to its own versioned release.
+const release = new URL(
+  `../desktop-v${version}/`,
+  plugins.updater.endpoints[0],
+);
 const platforms = {};
 const inputs = process.argv.slice(2);
 if (!inputs.length)
@@ -29,7 +34,7 @@ for (const input of inputs) {
   copyFileSync(path, join(output, name));
   platforms[target] = {
     signature,
-    url: new URL(name, plugins.updater.endpoints[0]).href,
+    url: new URL(name, release).href,
   };
 }
 writeFileSync(
