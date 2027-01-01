@@ -8,8 +8,10 @@ import {
 import { views, type ViewId } from "@/views";
 import { LanguageContext, useLanguage, useText } from "@/lib/language";
 import { usePreferences } from "@/hooks/usePreferences";
+import { useUpdates } from "@/hooks/useUpdates";
 import { DiscoveryView } from "@/views/DiscoveryView";
 import { SettingsView } from "@/views/SettingsView";
+import { UpdateNotice, UpdatesView } from "@/views/UpdatesView";
 import { AppSidebar } from "./AppSidebar";
 
 function ViewHeader({ active }: { active: ViewId }) {
@@ -39,10 +41,12 @@ export function AppLayout() {
 
   const preferences = usePreferences();
   const t = useLanguage(preferences.language);
+  const updates = useUpdates(preferences.autoCheck);
   const [fromSettings, setFromSettings] = useState(false);
   function select(id: ViewId) {
     setFromSettings(false);
     setActive(id);
+    if (id === "updates") updates.dismiss();
   }
   function changeStata() {
     setFromSettings(true);
@@ -69,8 +73,18 @@ export function AppLayout() {
                 }
               />
             )}
+            {active === "updates" && <UpdatesView updates={updates} />}
           </SidebarInset>
         </div>
+        {active !== "updates" &&
+          updates.available.length > 0 &&
+          !updates.dismissed && (
+            <UpdateNotice
+              available={updates.available}
+              dismiss={updates.dismiss}
+              onView={() => select("updates")}
+            />
+          )}
       </SidebarProvider>
     </LanguageContext.Provider>
   );

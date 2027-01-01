@@ -2,8 +2,8 @@ import { useState } from "react";
 import type { Language } from "@/lib/language";
 
 const key = "stata-bridge.desktop.preferences";
-type Preferences = { language: Language };
-const defaults: Preferences = { language: "system" };
+type Preferences = { language: Language; autoCheck: boolean };
+const defaults: Preferences = { language: "system", autoCheck: true };
 
 function readPreferences(): Preferences {
   try {
@@ -13,6 +13,10 @@ function readPreferences(): Preferences {
         saved.language === "zh-CN" || saved.language === "en"
           ? saved.language
           : "system",
+      autoCheck:
+        typeof saved.autoCheck === "boolean"
+          ? saved.autoCheck
+          : defaults.autoCheck,
     };
   } catch {
     return defaults;

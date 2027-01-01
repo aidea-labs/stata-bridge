@@ -7,9 +7,22 @@ export type Configuration = {
   installation: Installation | null;
   overridePath: string | null;
 };
+export type Component = "desktop" | "core";
+export type CheckResult =
+  | { status: "upToDate" | "notPublished" | "unsupported" | "error" }
+  | { status: "available"; version: string };
+
 export const desktop = {
   configuration: () => invoke<Configuration>("get_configuration"),
   discover: () => invoke<Installation[]>("discover_stata"),
   select: (path: string | null) =>
     invoke<Configuration>("select_stata", { path }),
+  coreVersion: () => invoke<string>("core_version"),
+  check: (component: Component) =>
+    invoke<CheckResult>(
+      component === "desktop" ? "check_desktop_update" : "check_core_update",
+    ),
+  install: (component: Component, version: string) =>
+    invoke<void>("install_update", { component, version }),
+  releases: () => invoke<void>("open_releases"),
 };

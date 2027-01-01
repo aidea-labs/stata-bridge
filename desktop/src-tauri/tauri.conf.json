@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "pnpm build && node scripts/bundle-core.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -40,8 +40,18 @@
       "icons/icon.ico"
     ],
     "resources": {
+      "bundled-core/": "core/",
       "../src/components/ui/LICENSE": "licenses/shadcn-ui.txt",
       "../node_modules/@fontsource-variable/geist/LICENSE": "licenses/geist.txt"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM5MTVCOTQxRERBQkY4NDEKUldSQitLdmRRYmtWeVhOUEN0dGhkZnNkU05DdHZXMHVZMGpheEZkZGljRVVFVWE1ck9xNUZwcDcK",
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://github.com/aidea-labs/stata-bridge/releases/download/desktop-latest/latest.json"
+      ]
     }
   }
 }

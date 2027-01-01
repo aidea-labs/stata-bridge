@@ -5,11 +5,13 @@ import {
   Copy,
   FileSliders,
   Languages,
+  RefreshCw,
   Terminal,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup } from "@/components/ui/field";
 import { Select } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import {
   ConfigError,
   PathText,
@@ -79,6 +81,17 @@ export function SettingsView({
               { value: "en", label: "English" },
               { value: "zh-CN", label: "简体中文" },
             ]}
+          />
+        </Field>
+        <Field
+          icon={RefreshCw}
+          label={t.automatic}
+          description={t.automaticHint}
+        >
+          <Switch
+            aria-label={t.automatic}
+            checked={preferences.autoCheck}
+            onCheckedChange={(autoCheck) => preferences.update({ autoCheck })}
           />
         </Field>
         {preferences.saveFailed && (
