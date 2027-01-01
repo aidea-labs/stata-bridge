@@ -155,3 +155,52 @@ it("enlarges both navigation groups in icon mode without resizing the toolbar", 
   await user.click(button("Expand sidebar"));
   expect(items.map((item) => item.className)).toEqual(expandedClasses);
 });
+
+it("tracks the divider, remembers its width and resets on double-click", async () => {
+  const user = userEvent.setup();
+  const first = render(<AppLayout />);
+  const grip = screen.getByRole("separator", { name: "Resize sidebar" });
+  const sidebar = screen.getByRole("complementary");
+  const pointer = { pointerId: 7, isPrimary: true, button: 0 };
+  const capture = vi.fn();
+  Object.defineProperty(grip, "setPointerCapture", { value: capture });
+  expect(sidebar.style.width).toBe("256px");
+  fireEvent.pointerDown(grip, { ...pointer, clientX: 259 });
+  expect(capture).toHaveBeenCalledWith(7);
+  fireEvent.pointerMove(grip, { ...pointer, clientX: 323 });
+  expect(sidebar.style.width).toBe("320px");
+  fireEvent.pointerUp(grip, { ...pointer, clientX: 339 });
+  expect(sidebar.style.width).toBe("336px");
+  await user.click(button("Collapse sidebar"));
+  expect(screen.queryByRole("separator")).toBeNull();
+  await user.click(button("Expand sidebar"));
+  expect(sidebar.style.width).toBe("336px");
+  first.unmount();
+  render(<AppLayout />);
+  const restored = screen.getByRole("separator");
+  expect(restored.getAttribute("aria-valuenow")).toBe("336");
+  fireEvent.doubleClick(restored);
+  expect(restored.getAttribute("aria-valuenow")).toBe("256");
+});
+
+it("respects width limits and restores the preferred width when the window grows", () => {
+  const windowWidth = vi
+    .spyOn(window, "innerWidth", "get")
+    .mockReturnValue(1000);
+  render(<AppLayout />);
+  const grip = screen.getByRole("separator");
+  const width = () => grip.getAttribute("aria-valuenow");
+  fireEvent.keyDown(grip, { key: "Home" });
+  fireEvent.keyDown(grip, { key: "ArrowLeft" });
+  expect(width()).toBe("192");
+  fireEvent.keyDown(grip, { key: "ArrowRight" });
+  expect(width()).toBe("200");
+  fireEvent.keyDown(grip, { key: "End" });
+  expect(width()).toBe("400");
+  windowWidth.mockReturnValue(800);
+  fireEvent.resize(window);
+  expect(width()).toBe("288");
+  windowWidth.mockReturnValue(1000);
+  fireEvent.resize(window);
+  expect(width()).toBe("400");
+});

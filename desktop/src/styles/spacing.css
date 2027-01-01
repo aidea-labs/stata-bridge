@@ -7,7 +7,6 @@
 }
 
 :root {
-  --sidebar-width: 16rem;
   /* Keep all three native macOS controls inside the collapsed rail. */
   --sidebar-width-icon: 5rem;
   --sidebar-motion: 180ms;

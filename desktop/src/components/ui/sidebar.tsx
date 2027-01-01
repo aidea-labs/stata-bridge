@@ -88,21 +88,151 @@ export function SidebarProvider({ children }: { children: ReactNode }) {
   );
 }
 
+const widthKey = "stata-bridge.sidebar.width";
+const defaultWidth = 256;
+const minWidth = 192;
+const maxWidth = 400;
+const minContentWidth = 512;
+
+function availableWidth() {
+  return Math.max(
+    minWidth,
+    Math.min(maxWidth, window.innerWidth - minContentWidth),
+  );
+}
+
+function readWidth() {
+  try {
+    const saved = Number(localStorage.getItem(widthKey));
+    if (Number.isInteger(saved) && saved >= minWidth && saved <= maxWidth)
+      return saved;
+  } catch {
+    // The width can still be changed for this session.
+  }
+  return defaultWidth;
+}
+
+type Drag = { pointerId: number; offset: number; width: number };
+
 export function Sidebar({ children }: { children: ReactNode }) {
   const { open } = useSidebar();
+  const t = useText();
+  const [preferred, setPreferred] = useState(readWidth);
+  const [limit, setLimit] = useState(availableWidth);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const width = Math.min(drag?.width ?? preferred, limit);
+
+  useEffect(() => {
+    const resize = () => setLimit(availableWidth());
+    const cancel = () => setDrag(null);
+    window.addEventListener("resize", resize);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("resize", resize);
+      window.removeEventListener("blur", cancel);
+    };
+  }, []);
+  useEffect(() => {
+    if (!open) setDrag(null);
+  }, [open]);
+
+  function clamp(value: number) {
+    return Math.max(minWidth, Math.min(limit, Math.round(value)));
+  }
+  function save(value: number) {
+    const next = clamp(value);
+    setPreferred(next);
+    try {
+      localStorage.setItem(widthKey, String(next));
+    } catch {
+      // Storage may be disabled in the webview.
+    }
+  }
+
   return (
-    <aside
-      id="app-sidebar"
-      data-slot="sidebar"
-      data-state={open ? "expanded" : "collapsed"}
-      className="group/sidebar relative flex w-(--sidebar-width) shrink-0 flex-col
-        overflow-hidden bg-sidebar px-2 pb-2 text-sidebar-foreground
-        select-none transition-[width] duration-(--sidebar-motion) ease-out
-        after:absolute after:inset-y-0 after:right-0 after:w-px after:bg-sidebar-border
-        data-[state=collapsed]:w-(--sidebar-width-icon) motion-reduce:transition-none"
-    >
-      {children}
-    </aside>
+    <>
+      <aside
+        id="app-sidebar"
+        data-slot="sidebar"
+        data-state={open ? "expanded" : "collapsed"}
+        style={{ width: open ? width : undefined }}
+        className={cn(
+          "group/sidebar relative flex w-(--sidebar-width-icon) shrink-0 flex-col overflow-hidden bg-sidebar px-2 pb-2 text-sidebar-foreground select-none",
+          "after:absolute after:inset-y-0 after:right-0 after:w-px after:bg-sidebar-border",
+          !drag &&
+            "transition-[width] duration-(--sidebar-motion) ease-out motion-reduce:transition-none",
+        )}
+      >
+        {children}
+      </aside>
+      {open && (
+        <div
+          role="separator"
+          aria-label={t.resizeSidebar}
+          aria-orientation="vertical"
+          aria-controls="app-sidebar"
+          aria-valuemin={minWidth}
+          aria-valuemax={limit}
+          aria-valuenow={width}
+          title={t.resizeHint}
+          tabIndex={0}
+          data-tauri-drag-region="false"
+          className={cn(
+            "relative z-10 -mx-1.5 w-3 shrink-0 cursor-col-resize touch-none select-none outline-none",
+            "after:absolute after:inset-y-0 after:left-1/2 after:w-0.5 after:-translate-x-1/2",
+            "hover:after:bg-sidebar-ring/60 focus-visible:after:bg-sidebar-ring",
+            drag && "after:bg-sidebar-ring",
+          )}
+          onPointerDown={(event) => {
+            if (event.button !== 0 || !event.isPrimary) return;
+            event.preventDefault();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            setDrag({
+              pointerId: event.pointerId,
+              offset: event.clientX - width,
+              width,
+            });
+          }}
+          onPointerMove={(event) => {
+            if (drag?.pointerId === event.pointerId) {
+              setDrag({ ...drag, width: clamp(event.clientX - drag.offset) });
+            }
+          }}
+          onPointerUp={(event) => {
+            if (drag?.pointerId !== event.pointerId) return;
+            const released = clamp(event.clientX - drag.offset);
+            if (released !== Math.min(preferred, limit)) save(released);
+            setDrag(null);
+          }}
+          onLostPointerCapture={() => setDrag(null)}
+          onPointerCancel={() => setDrag(null)}
+          onDoubleClick={() => save(defaultWidth)}
+          onKeyDown={(event) => {
+            const step = event.shiftKey ? 32 : 8;
+            switch (event.key) {
+              case "ArrowLeft":
+                save(width - step);
+                break;
+              case "ArrowRight":
+                save(width + step);
+                break;
+              case "Home":
+                save(minWidth);
+                break;
+              case "End":
+                save(limit);
+                break;
+              case "Enter":
+                save(defaultWidth);
+                break;
+              default:
+                return;
+            }
+            event.preventDefault();
+          }}
+        />
+      )}
+    </>
   );
 }
 
