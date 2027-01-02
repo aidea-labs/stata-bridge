@@ -364,8 +364,10 @@ impl StataRuntime {
     /// Execute and emit ordered UTF-8 fragments while the native command runs.
     ///
     /// The output callback runs on a dedicated reader thread and must return
-    /// promptly. Its fragments together equal the output in a successful result.
-    /// The capture fails explicitly if the task exceeds 8 MiB or 65,536 fragments.
+    /// promptly. The fragments together equal the captured output in a successful
+    /// result. Bridge caps the capture at 8 MiB or 65,536 fragments.
+    /// On Windows, an extreme burst can overflow Stata's default output buffer
+    /// between reads. Bridge cannot detect text that Stata discards before capture.
     ///
     /// # Safety
     ///

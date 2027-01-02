@@ -160,21 +160,93 @@ quietly {{
         let result = task.wait().unwrap();
         assert_eq!(result.return_code, 0, "{command}");
         assert_eq!(result.output, transcript);
-        let mut rows = String::new();
-        for line in transcript.lines().filter(|line| line.starts_with("ROW|")) {
-            writeln!(rows, "{line}").unwrap();
+        let mut actual = transcript
+            .lines()
+            .filter(|line| line.starts_with("ROW|") || line.starts_with("SAME|"));
+        let ordered = expected
+            .lines()
+            .chain(std::iter::repeat_n("SAME|重复 café 🧪", repeats));
+        for (index, line) in ordered.enumerate() {
+            assert_eq!(
+                actual.next(),
+                Some(line),
+                "{command}, output line {}",
+                index + 1
+            );
         }
-        assert_eq!(rows.len(), expected.len(), "{command} lost output");
-        assert!(rows == expected, "{command} altered Unicode or row order");
-        assert_eq!(
-            transcript
-                .lines()
-                .filter(|line| *line == "SAME|重复 café 🧪")
-                .count(),
-            repeats,
-            "{command}",
-        );
+        assert_eq!(actual.next(), None, "{command} emitted an extra line");
     }
+    stata.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires a licensed Stata build with verified native streaming"]
+fn native_stream_reports_the_capture_limit_and_preserves_the_session() {
+    use std::fmt::Write;
+
+    const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
+    // Each numbered line is 196 bytes, including the newline. The fixtures
+    // straddle the limit with room for Stata's command echo and footer.
+    const BELOW: usize = 42_798;
+    const ABOVE: usize = 42_800;
+
+    let temp = tempfile::tempdir().unwrap();
+    let payload = "中🧪é".repeat(20) + "漢ab";
+    for (name, rows) in [("below.do", BELOW), ("above.do", ABOVE)] {
+        let mut script = String::from("quietly {\n");
+        for first in (1..=rows).step_by(2000) {
+            let last = (first + 1999).min(rows);
+            writeln!(
+                script,
+                r#"    noisily mata: for (i={first}; i<={last}; i++) printf("ROW|%05.0f|%s\n", i, "{payload}")"#,
+            )
+            .unwrap();
+            // Let the reader drain the native buffer so this test exercises
+            // Bridge's limit on bytes collected across reads.
+            script.push_str("    sleep 24\n");
+        }
+        script.push_str("}\n");
+        std::fs::write(temp.path().join(name), script).unwrap();
+    }
+    let mut stata = session(temp.path());
+    assert!(stata.supports_streaming());
+    for command in ["set linesize 255", "scalar edgecheck = 73809"] {
+        assert_eq!(stata.execute(command).unwrap().return_code, 0);
+    }
+
+    let (below, mut output) = stata.execute_streaming("do below.do").unwrap();
+    let mut transcript = String::new();
+    while let Some(chunk) = output.next_chunk().unwrap() {
+        transcript.push_str(&chunk.output);
+    }
+    let result = below.wait().unwrap();
+    assert_eq!(result.return_code, 0);
+    assert_eq!(result.output, transcript);
+    assert!((CAPTURE_LIMIT - 512..CAPTURE_LIMIT).contains(&transcript.len()));
+    let mut rows = transcript.lines().filter(|line| line.starts_with("ROW|"));
+    for row in 1..=BELOW {
+        let expected = format!("ROW|{row:05}|{payload}");
+        assert_eq!(rows.next(), Some(expected.as_str()), "output row {row}");
+    }
+    assert_eq!(rows.next(), None);
+
+    let (above, mut output) = stata.execute_streaming("do above.do").unwrap();
+    let mut captured = 0;
+    loop {
+        match output.next_chunk() {
+            Ok(Some(chunk)) => captured += chunk.output.len(),
+            Err(StataError::WorkerRejected { code, .. }) if code == "output_limit" => break,
+            other => panic!("expected output_limit after captured fragments, got {other:?}"),
+        }
+    }
+    assert!(captured > 0 && captured <= CAPTURE_LIMIT);
+    assert!(matches!(
+        above.wait(),
+        Err(StataError::WorkerRejected { code, .. }) if code == "output_limit"
+    ));
+    let result = stata.execute("display edgecheck").unwrap();
+    assert_eq!(result.return_code, 0);
+    assert_eq!(result.output.trim(), "73809");
     stata.shutdown().unwrap();
 }
 
