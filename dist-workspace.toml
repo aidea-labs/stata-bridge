@@ -15,24 +15,19 @@ targets = [
     "x86_64-apple-darwin",
     "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-gnu",
-    # Re-enable the Windows targets, installer, archive and runner together
-    # once the CLI, MCP server and worker build and pass tests on Windows.
-    # "aarch64-pc-windows-msvc",
-    # "x86_64-pc-windows-msvc",
+    # Windows Core is verified on x64; ARM64 desktop uses the x64 Core.
+    "x86_64-pc-windows-msvc",
 ]
 installers = [
     "shell",
-    # "powershell",
+    "powershell",
 ]
 install-path = "~/.local/bin"
 install-updater = true
 unix-archive = ".tar.gz"
-# windows-archive = ".zip"
+windows-archive = ".zip"
 checksum = "sha256"
 source-tarball = false
-
-# [dist.github-custom-runners]
-# aarch64-pc-windows-msvc = { runner = "windows-11-arm", host = "aarch64-pc-windows-msvc" }
 
 [dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1"
