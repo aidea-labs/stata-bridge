@@ -6,6 +6,30 @@
   "force-tag-creation": true,
   "always-update": true,
   "packages": {
-    ".": {}
-  }
+    ".": {
+      "exclude-paths": [
+        "desktop",
+        ".github"
+      ]
+    },
+    "desktop": {
+      "release-type": "node",
+      "component": "desktop",
+      "include-component-in-tag": true,
+      "make-latest": false,
+      "extra-files": [
+        {
+          "type": "json",
+          "path": "src-tauri/tauri.conf.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "toml",
+          "path": "src-tauri/Cargo.toml",
+          "jsonpath": "$.package.version"
+        }
+      ]
+    }
+  },
+  "separate-pull-requests": false
 }

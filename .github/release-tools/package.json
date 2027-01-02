@@ -1,0 +1,7 @@
+{
+  "name": "stata-bridge-release-tools",
+  "private": true,
+  "type": "module",
+  "scripts": {"test": "node --test"},
+  "dependencies": {"release-please": "17.13.1"}
+}
