@@ -131,14 +131,12 @@ fn default_history_uses_the_project_data_directory() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     #[cfg(target_os = "macos")]
-    let directory = root.join("Library/Application Support/com.aidea-labs.stata-bridge");
+    let directory = Some(root.join("Library/Application Support/com.aidea-labs.stata-bridge"));
     #[cfg(target_os = "linux")]
-    let directory = root.join("xdg-data/stata-bridge");
+    let directory = Some(root.join("xdg-data/stata-bridge"));
     #[cfg(windows)]
     let directory = directories::ProjectDirs::from("com", "aidea-labs", "stata-bridge")
-        .unwrap()
-        .data_dir()
-        .to_owned();
+        .map(|dirs| dirs.data_dir().to_owned());
 
     for data_path in [None, Some("")] {
         let mut command = cli(root);
@@ -152,12 +150,21 @@ fn default_history_uses_the_project_data_directory() {
             Some(value) => command.env("STATA_BRIDGE_DATA_PATH", value),
         };
         let output = command.args(["run", "--db-path"]).output().unwrap();
-        assert_eq!(
-            Path::new(success(output).trim()),
-            directory.join("worker.db")
-        );
-        #[cfg(unix)]
-        assert!(!directory.exists());
+        if let Some(directory) = &directory {
+            assert_eq!(
+                Path::new(success(output).trim()),
+                directory.join("worker.db")
+            );
+            #[cfg(unix)]
+            assert!(!directory.exists());
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Unable to determine Stata Bridge directories")
+            );
+        }
         assert!(!root.join("another-app").exists());
     }
 }

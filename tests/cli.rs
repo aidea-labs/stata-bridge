@@ -15,14 +15,15 @@ impl TestContext {
         }
     }
 
+    fn config_file(&self) -> PathBuf {
+        self.directory.path().join("isolated config/review.toml")
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stata-cli"));
 
         command
-            .env(
-                "STATA_BRIDGE_CONFIG_PATH",
-                self.directory.path().join("isolated config/config.toml"),
-            )
+            .env("STATA_BRIDGE_CONFIG_PATH", self.config_file())
             .env_remove("STATA_APP_PATH");
 
         command
@@ -122,10 +123,7 @@ fn test_config_help() {
 #[test]
 fn test_config_path() {
     let ctx = TestContext::new();
-    let path = ctx.config_path();
-
-    assert!(path.is_absolute());
-    assert_eq!(path.file_name().unwrap(), "config.toml");
+    assert_eq!(ctx.config_path(), ctx.config_file());
 }
 
 #[test]
@@ -154,9 +152,7 @@ fn relative_config_override_resolves_from_the_working_directory() {
 fn unset_or_empty_config_override_resolves_to_the_platform_default() {
     let ctx = TestContext::new();
     let expected = directories::ProjectDirs::from("com", "aidea-labs", "stata-bridge")
-        .unwrap()
-        .config_dir()
-        .join("config.toml");
+        .map(|dirs| dirs.config_dir().join("config.toml"));
     for value in [None, Some("")] {
         let mut command = ctx.command();
         match value {
@@ -164,11 +160,20 @@ fn unset_or_empty_config_override_resolves_to_the_platform_default() {
             Some(value) => command.env("STATA_BRIDGE_CONFIG_PATH", value),
         };
         let output = command.args(["config", "path"]).output().unwrap();
-        assert!(output.status.success());
-        assert_eq!(
-            Path::new(String::from_utf8(output.stdout).unwrap().trim()),
-            expected
-        );
+        if let Some(path) = &expected {
+            assert!(output.status.success());
+            assert_eq!(
+                Path::new(String::from_utf8(output.stdout).unwrap().trim()),
+                path
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(5));
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Unable to determine Stata Bridge directories")
+            );
+        }
     }
 }
 
