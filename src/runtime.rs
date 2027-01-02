@@ -92,6 +92,24 @@ pub struct StataResult {
     pub output: String,
 }
 
+const fn streaming_capability(verified: bool) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && verified
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::streaming_capability;
+
+    #[test]
+    fn streaming_requires_both_a_verified_binary_and_the_verified_platform() {
+        assert!(!streaming_capability(false));
+        assert_eq!(
+            streaming_capability(true),
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        );
+    }
+}
+
 impl StataRuntime {
     /// Create a new Stata runtime without initializing it.
     ///
@@ -273,7 +291,7 @@ impl StataRuntime {
 
     /// Whether this runtime matches the native build verified for streaming.
     pub fn supports_streaming(&self) -> bool {
-        self.verified_streaming
+        streaming_capability(self.verified_streaming)
     }
 
     /// Execute and emit ordered UTF-8 fragments while the native command runs.
