@@ -222,7 +222,7 @@ it("allows returning to automatic detection and preserves an environment overrid
   await user.click(screen.getByRole("button", { name: "Use" }));
   expect(desktop.select).toHaveBeenCalledWith(null);
   await screen.findByRole("heading", { name: "Configure" });
-  expect(screen.getByText("Auto-detect")).toBeTruthy();
+  expect(await screen.findByText("Auto-detect")).toBeTruthy();
   expect(screen.getByTitle(overridePath).textContent).toBe(overridePath);
 });
 
