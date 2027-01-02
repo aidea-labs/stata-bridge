@@ -9,10 +9,15 @@ fn test_default_config() {
 
 #[test]
 fn test_config_path() {
-    let path = StataBridgeConfig::config_path().unwrap();
-
-    assert!(path.is_absolute());
-    assert_eq!(path.file_name().unwrap(), "config.toml");
+    let actual = StataBridgeConfig::config_path();
+    if let Some(path) = std::env::var_os("STATA_BRIDGE_CONFIG_PATH").filter(|path| !path.is_empty())
+    {
+        assert_eq!(actual.unwrap(), std::path::absolute(path).unwrap());
+    } else if let Some(dirs) = directories::ProjectDirs::from("com", "aidea-labs", "stata-bridge") {
+        assert_eq!(actual.unwrap(), dirs.config_dir().join("config.toml"));
+    } else {
+        assert_eq!(actual.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 }
 
 #[test]

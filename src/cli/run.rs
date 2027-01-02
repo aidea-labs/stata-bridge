@@ -67,8 +67,8 @@ fn installation() -> Result<StataInstallation> {
 }
 
 fn default_database_path() -> io::Result<PathBuf> {
-    match env::var_os("STATA_BRIDGE_DATA_PATH").filter(|var| !var.is_empty()) {
-        Some(path) => Ok(std::path::absolute(path)?.join(".stata-bridge/worker.db")),
+    match StataBridgeConfig::history_path_override()? {
+        Some(path) => Ok(path),
         None => Ok(StataBridgeConfig::data_dir()?.join("worker.db")),
     }
 }
@@ -111,7 +111,9 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         None => env::current_dir()?,
     };
     let stata = installation()?;
-    let worker = env::current_exe()?.with_file_name("stata-worker");
+    let worker = env::current_exe()?
+        .with_file_name("stata-worker")
+        .with_extension(env::consts::EXE_EXTENSION);
     if !worker.is_file() {
         return Err(format!(
             "Install stata-worker alongside stata-cli: {}",
