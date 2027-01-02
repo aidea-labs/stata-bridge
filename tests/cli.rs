@@ -15,17 +15,15 @@ impl TestContext {
         }
     }
 
+    fn config_file(&self) -> PathBuf {
+        self.directory.path().join("isolated config/review.toml")
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stata-cli"));
 
-        let home = self.directory.path();
-
         command
-            .env("HOME", home)
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("APPDATA", home.join("AppData/Roaming"))
-            .env("LOCALAPPDATA", home.join("AppData/Local"))
-            .env("USERPROFILE", home)
+            .env("STATA_BRIDGE_CONFIG_PATH", self.config_file())
             .env_remove("STATA_APP_PATH");
 
         command
@@ -125,10 +123,58 @@ fn test_config_help() {
 #[test]
 fn test_config_path() {
     let ctx = TestContext::new();
-    let path = ctx.config_path();
+    assert_eq!(ctx.config_path(), ctx.config_file());
+}
 
-    assert!(path.is_absolute());
-    assert_eq!(path.file_name().unwrap(), "config.toml");
+#[test]
+fn relative_config_override_resolves_from_the_working_directory() {
+    let ctx = TestContext::new();
+    let directory = ctx.directory.path();
+    let relative = Path::new("测试 config.toml");
+    let output = ctx
+        .command()
+        .current_dir(directory)
+        .env("STATA_BRIDGE_CONFIG_PATH", relative)
+        .args(["config", "path"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let resolved = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    assert_eq!(resolved.file_name(), relative.file_name());
+    assert_eq!(
+        resolved.parent().unwrap().canonicalize().unwrap(),
+        directory.canonicalize().unwrap()
+    );
+    assert!(!directory.join(relative).exists());
+}
+
+#[test]
+fn unset_or_empty_config_override_resolves_to_the_platform_default() {
+    let ctx = TestContext::new();
+    let expected = directories::ProjectDirs::from("com", "aidea-labs", "stata-bridge")
+        .map(|dirs| dirs.config_dir().join("config.toml"));
+    for value in [None, Some("")] {
+        let mut command = ctx.command();
+        match value {
+            None => command.env_remove("STATA_BRIDGE_CONFIG_PATH"),
+            Some(value) => command.env("STATA_BRIDGE_CONFIG_PATH", value),
+        };
+        let output = command.args(["config", "path"]).output().unwrap();
+        if let Some(path) = &expected {
+            assert!(output.status.success());
+            assert_eq!(
+                Path::new(String::from_utf8(output.stdout).unwrap().trim()),
+                path
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(5));
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Unable to determine Stata Bridge directories")
+            );
+        }
+    }
 }
 
 #[test]
