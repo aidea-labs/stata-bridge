@@ -18,14 +18,11 @@ impl TestContext {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stata-cli"));
 
-        let home = self.directory.path();
-
         command
-            .env("HOME", home)
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("APPDATA", home.join("AppData/Roaming"))
-            .env("LOCALAPPDATA", home.join("AppData/Local"))
-            .env("USERPROFILE", home)
+            .env(
+                "STATA_BRIDGE_CONFIG_PATH",
+                self.directory.path().join("isolated config/config.toml"),
+            )
             .env_remove("STATA_APP_PATH");
 
         command
@@ -129,6 +126,50 @@ fn test_config_path() {
 
     assert!(path.is_absolute());
     assert_eq!(path.file_name().unwrap(), "config.toml");
+}
+
+#[test]
+fn relative_config_override_resolves_from_the_working_directory() {
+    let ctx = TestContext::new();
+    let directory = ctx.directory.path();
+    let relative = Path::new("测试 config.toml");
+    let output = ctx
+        .command()
+        .current_dir(directory)
+        .env("STATA_BRIDGE_CONFIG_PATH", relative)
+        .args(["config", "path"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let resolved = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    assert_eq!(resolved.file_name(), relative.file_name());
+    assert_eq!(
+        resolved.parent().unwrap().canonicalize().unwrap(),
+        directory.canonicalize().unwrap()
+    );
+    assert!(!directory.join(relative).exists());
+}
+
+#[test]
+fn unset_or_empty_config_override_resolves_to_the_platform_default() {
+    let ctx = TestContext::new();
+    let expected = directories::ProjectDirs::from("com", "aidea-labs", "stata-bridge")
+        .unwrap()
+        .config_dir()
+        .join("config.toml");
+    for value in [None, Some("")] {
+        let mut command = ctx.command();
+        match value {
+            None => command.env_remove("STATA_BRIDGE_CONFIG_PATH"),
+            Some(value) => command.env("STATA_BRIDGE_CONFIG_PATH", value),
+        };
+        let output = command.args(["config", "path"]).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            Path::new(String::from_utf8(output.stdout).unwrap().trim()),
+            expected
+        );
+    }
 }
 
 #[test]

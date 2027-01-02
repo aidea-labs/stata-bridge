@@ -578,9 +578,14 @@ impl WorkerState {
             .into());
         }
 
-        let dirs = BaseDirs::new().ok_or("Unable to locate the Stata-MCP home directory")?;
-        let options = RunOptions::new(dirs.home_dir().join(".statamcp/worker.db"))
-            .with_interrupt(self.interrupt.clone());
+        let database_path = match StataBridgeConfig::history_path_override()? {
+            Some(path) => path,
+            None => BaseDirs::new()
+                .ok_or("Unable to locate the Stata-MCP home directory")?
+                .home_dir()
+                .join(".statamcp/worker.db"),
+        };
+        let options = RunOptions::new(database_path).with_interrupt(self.interrupt.clone());
         let session = RunSession::spawn(
             &StataWorkerConfig::new(executable, self.installation.clone()),
             options,

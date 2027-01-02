@@ -1,3 +1,4 @@
+use std::env;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -20,14 +21,23 @@ impl StataBridgeConfig {
         })
     }
 
-    /// Get the configuration file path.
+    /// Get the configuration file path, honoring STATA_BRIDGE_CONFIG_PATH.
     pub fn config_path() -> io::Result<PathBuf> {
-        Ok(Self::project_dirs()?.config_dir().join("config.toml"))
+        match path_override("STATA_BRIDGE_CONFIG_PATH")? {
+            Some(path) => Ok(path),
+            None => Ok(Self::project_dirs()?.config_dir().join("config.toml")),
+        }
     }
 
     /// Get the application's default directory for persistent data.
     pub fn data_dir() -> io::Result<PathBuf> {
         Ok(Self::project_dirs()?.data_dir().to_owned())
+    }
+
+    #[doc(hidden)]
+    pub fn history_path_override() -> io::Result<Option<PathBuf>> {
+        Ok(path_override("STATA_BRIDGE_DATA_PATH")?
+            .map(|path| path.join(".stata-bridge/worker.db")))
     }
 
     /// Load the configuration from disk.
@@ -81,4 +91,11 @@ impl StataBridgeConfig {
         let config = Self::load()?;
         Ok(config.stata_path)
     }
+}
+
+fn path_override(variable: &str) -> io::Result<Option<PathBuf>> {
+    env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(std::path::absolute)
+        .transpose()
 }

@@ -67,8 +67,8 @@ fn installation() -> Result<StataInstallation> {
 }
 
 fn default_database_path() -> io::Result<PathBuf> {
-    match env::var_os("STATA_BRIDGE_DATA_PATH").filter(|var| !var.is_empty()) {
-        Some(path) => Ok(std::path::absolute(path)?.join(".stata-bridge/worker.db")),
+    match StataBridgeConfig::history_path_override()? {
+        Some(path) => Ok(path),
         None => Ok(StataBridgeConfig::data_dir()?.join("worker.db")),
     }
 }

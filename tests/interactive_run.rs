@@ -8,10 +8,11 @@ use std::{
 fn cli(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_stata-cli"));
     command
-        .env("HOME", root)
-        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("STATA_BRIDGE_CONFIG_PATH", root.join("config.toml"))
         .env("STATA_BRIDGE_DATA_PATH", root.join("data"))
         .env("TMPDIR", root)
+        .env("TEMP", root)
+        .env("TMP", root)
         .env_remove("STATA_APP_PATH")
         .current_dir(root);
     command
@@ -124,7 +125,7 @@ fn db_path_is_read_only_and_stdio_is_the_only_transport() {
     assert!(!root.join("data").exists());
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn default_history_uses_the_project_data_directory() {
     let temp = tempfile::tempdir().unwrap();
@@ -133,12 +134,19 @@ fn default_history_uses_the_project_data_directory() {
     let directory = root.join("Library/Application Support/com.aidea-labs.stata-bridge");
     #[cfg(target_os = "linux")]
     let directory = root.join("xdg-data/stata-bridge");
+    #[cfg(windows)]
+    let directory = directories::ProjectDirs::from("com", "aidea-labs", "stata-bridge")
+        .unwrap()
+        .data_dir()
+        .to_owned();
 
     for data_path in [None, Some("")] {
         let mut command = cli(root);
+        command.env("DATA_PATH", root.join("another-app"));
+        #[cfg(unix)]
         command
-            .env("XDG_DATA_HOME", root.join("xdg-data"))
-            .env("DATA_PATH", root.join("another-app"));
+            .env("HOME", root)
+            .env("XDG_DATA_HOME", root.join("xdg-data"));
         match data_path {
             None => command.env_remove("STATA_BRIDGE_DATA_PATH"),
             Some(value) => command.env("STATA_BRIDGE_DATA_PATH", value),
@@ -148,8 +156,28 @@ fn default_history_uses_the_project_data_directory() {
             Path::new(success(output).trim()),
             directory.join("worker.db")
         );
+        #[cfg(unix)]
         assert!(!directory.exists());
+        assert!(!root.join("another-app").exists());
     }
+}
+
+#[test]
+fn relative_history_override_uses_the_process_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = cli(root)
+        .env("STATA_BRIDGE_DATA_PATH", "历史 data")
+        .args(["run", "--db-path"])
+        .output()
+        .unwrap();
+    let database = std::path::PathBuf::from(success(output).trim());
+    assert!(database.ends_with("历史 data/.stata-bridge/worker.db"));
+    assert_eq!(
+        database.ancestors().nth(3).unwrap().canonicalize().unwrap(),
+        root.canonicalize().unwrap()
+    );
+    assert!(!root.join("历史 data").exists());
 }
 
 fn execute(root: &Path, args: &[&str], code: &str) -> Output {
@@ -206,21 +234,38 @@ fn working_dir_sets_stata_paths_and_initial_workspace() {
     let out_default = success(execute(root, &[], "set linesize 255\npwd\nexit\n"));
     let project = project.canonicalize().unwrap();
     let root = root.canonicalize().unwrap();
-    assert!(out.lines().any(|line| Path::new(line) == project), "{out}");
+    assert!(
+        out.lines()
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| path.canonicalize().ok())
+            .any(|path| path == project),
+        "{out}"
+    );
     assert!(out.lines().any(|line| line == "314159"), "{out}");
-    assert_eq!(Path::new(out.lines().last().unwrap()), root);
-    assert_eq!(Path::new(out_default.trim()), root);
+    assert_eq!(
+        Path::new(out.lines().last().unwrap())
+            .canonicalize()
+            .unwrap(),
+        root
+    );
+    assert_eq!(Path::new(out_default.trim()).canonicalize().unwrap(), root);
     let db = rusqlite::Connection::open(root.join("data/.stata-bridge/worker.db")).unwrap();
     let workspaces = db
         .prepare("SELECT workspace FROM workers ORDER BY created_at")
         .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([], |row| {
+            row.get::<_, String>(0).map(std::path::PathBuf::from)
+        })
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(
-        workspaces,
-        [project.to_string_lossy(), root.to_string_lossy()]
+        workspaces
+            .iter()
+            .map(|path| path.canonicalize().unwrap())
+            .collect::<Vec<_>>(),
+        [project, root]
     );
 }
 
@@ -383,7 +428,9 @@ fn preparation_failure_is_recorded_alongside_initialization() {
     let scratch = root.join("stata$files");
     std::fs::create_dir(&scratch).unwrap();
     let mut child = licensed_cli(root)
-        .env("TMPDIR", scratch)
+        .env("TMPDIR", &scratch)
+        .env("TEMP", &scratch)
+        .env("TMP", &scratch)
         .args(["run", "--log", "failure.log"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
