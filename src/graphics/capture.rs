@@ -4,8 +4,6 @@ use super::GraphFailure;
 mod windows;
 #[cfg(windows)]
 pub(super) use windows::capture;
-#[cfg(windows)]
-pub(super) use windows::verified_installation;
 
 #[cfg(any(unix, test))]
 use std::io;

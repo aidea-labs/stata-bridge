@@ -268,6 +268,12 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
                 .input_schema
         };
         let run_tool = tools.iter().find(|tool| tool.name == "run").unwrap();
+        assert!(
+            run_tool
+                .description
+                .as_deref()
+                .is_some_and(|description| description.contains("full captured output"))
+        );
         let result = run_tool.output_schema.as_ref().expect("run output schema");
         assert_eq!(result["properties"]["runs"]["type"], "array");
         assert!(serde_json::to_string(result)?.contains("content_index"));
@@ -627,7 +633,9 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         let transcript = &large_reply.content[0].as_text().unwrap().text;
         assert!(transcript.starts_with(". quietly {\n预览"));
         assert_eq!(transcript.matches(". quietly {").count(), 1);
-        assert!(transcript.contains("[Output truncated."));
+        assert!(transcript.contains(
+            "[Output truncated. Use export_as_log to retrieve the full captured output.]"
+        ));
         let large = large_reply.into_typed::<serde_json::Value>()?;
         let preview = large["runs"][0]["output"].as_str().unwrap();
         assert_eq!(large["runs"][0]["run_id"], 7);

@@ -158,7 +158,7 @@ struct RunRecord {
     warning: Option<String>,
     /// Captured text output, possibly truncated.
     output: String,
-    /// If true, use export_as_log to retrieve the full output.
+    /// If true and history was saved, export_as_log retrieves the full captured output.
     output_truncated: bool,
     /// Graphs captured for this block, omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -209,7 +209,7 @@ impl RunRecord {
                 text.push_str("[Output truncated.]\n");
             } else {
                 text.push_str(
-                    "[Output truncated. Use export_as_log to retrieve the full output.]\n",
+                    "[Output truncated. Use export_as_log to retrieve the full captured output.]\n",
                 );
             }
         }
@@ -656,8 +656,10 @@ impl StataMcp {
     /// Returns Stata commands and text output, available PNG graph previews, and structured
     /// records with the session ID, run IDs, statuses, return codes, and output.
     /// Check status and warnings before continuing. A history write failure does not undo
-    /// Stata commands. Do not retry automatically. Use export_as_log for truncated output
-    /// only when history was saved.
+    /// Stata commands. Do not retry automatically. If the response is truncated and history
+    /// was saved, export_as_log retrieves the full captured output. A burst can overflow
+    /// Stata's default Windows buffer before Bridge reads it. History cannot recover text
+    /// lost at that point.
     ///
     /// Example: {"codeblocks":["sysuse auto, clear","regress mpg price","scatter mpg price"]}
     /// Keep each multiline command in a single string, including the entire loop body.
@@ -774,8 +776,8 @@ impl StataMcp {
 
     /// Export this session's finished commands and full text output to a new Stata log (.log).
     ///
-    /// Use this tool to preserve a complete textual record of attempted commands, including
-    /// errors and interruptions, or retrieve output that was truncated in a run response.
+    /// Use this tool to export the full captured output of recorded commands, including
+    /// errors and interruptions, or to retrieve captured output truncated in a run response.
     /// Skipped commands are excluded. Graph image files and live dataset state are not exported.
     ///
     /// By default the file is written to .statamcp/stata-logs/YYYY-MM-DD_HH-MM-SS.log

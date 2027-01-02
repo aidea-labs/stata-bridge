@@ -50,6 +50,13 @@ claude mcp add --scope user stata-mcp -- stata-cli mcp-server
 
 To verify the setup, start a new chat and ask your agent to run `display 2 + 2` using Stata. It should return `4`.
 
+### Live output on Windows
+
+On Windows x64, live output is enabled for the verified StataNow/MP 19.5 library
+build 521.19.5.048. Bridge checks the exact loaded library before enabling it.
+Other builds use buffered output. Windows Stata uses its default output buffer,
+so bursts that fill it between reads can lose text without a truncation alert.
+
 ## License
 
 [AGPL-3.0 LICENSE](LICENSE)

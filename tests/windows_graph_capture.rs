@@ -120,7 +120,6 @@ fn capture_without_a_current_graph_preserves_the_absence_of_one() {
     let mut session =
         StataSession::spawn(&worker(root.path().to_owned()), Default::default()).unwrap();
     assert!(session.supports_graphics());
-    assert!(!session.supports_streaming());
     for code in [
         "set obs 8",
         "generate x = _n",

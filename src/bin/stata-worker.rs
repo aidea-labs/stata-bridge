@@ -136,10 +136,13 @@ fn control(
                     continue;
                 }
                 if !streaming_supported {
-                    connection.respond(id, error(
-                        "streaming_not_supported",
-                        "Streaming requires the verified macOS ARM64 StataNow MP 19.5.015 library",
-                    ));
+                    connection.respond(
+                        id,
+                        error(
+                            "streaming_not_supported",
+                            "Streaming requires a verified StataNow/MP 19.5 runtime build",
+                        ),
+                    );
                     continue;
                 }
                 true
@@ -214,9 +217,10 @@ fn control(
                     error("task_not_active", "No active task matches this Task ID")
                 } else {
                     match &interrupt {
-                        // Cross-thread break is supported here based on the
-                        // isolated macOS StataNow MP 19.5 tests. This is not
-                        // a vendor guarantee for other builds or call races.
+                        // Cross-thread break was tested with StataNow/MP 19.5.015
+                        // on macOS ARM64 and 521.19.5.048 on Windows x64.
+                        // Acceptance means the request was issued. Use the
+                        // execution result to tell whether Stata stopped.
                         Ok(handle) if unsafe { handle.request_break() } => {
                             ResponseResult::InterruptAccepted { task_id }
                         }

@@ -4,58 +4,15 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
-use crate::discovery::{StataEdition, StataInstallation};
 use crate::runtime::windows_stata_path;
 use crate::windows_security::{PrivateSecurity, verify_private, wide};
 
 use super::GraphFailure;
-
-pub(in crate::graphics) fn verified_installation(installation: &StataInstallation) -> bool {
-    // Windows x64 StataNow/MP 19.5 (521.19.5.048). Only graph capture has
-    // been verified on this image; this check does not authorize streaming.
-    const FILE_BYTES: u64 = 87_251_152;
-    const SHA256: [u8; 32] = [
-        0xfd, 0xc4, 0x7c, 0x25, 0xec, 0x73, 0xee, 0x16, 0x16, 0xd4, 0xad, 0x5f, 0x26, 0x73, 0x49,
-        0x36, 0x7e, 0x35, 0x36, 0xa3, 0xe0, 0x90, 0x31, 0xa8, 0xa6, 0xd0, 0x02, 0x06, 0xa7, 0x08,
-        0x41, 0xb5,
-    ];
-    if !cfg!(target_arch = "x86_64")
-        || installation.edition != StataEdition::MP
-        || installation.version != "19.5"
-    {
-        return false;
-    }
-    let Some(file) = installation
-        .library
-        .as_ref()
-        .and_then(|path| File::open(path).ok())
-    else {
-        return false;
-    };
-    if !file
-        .metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == FILE_BYTES)
-    {
-        return false;
-    }
-    let mut file = file.take(FILE_BYTES + 1);
-    let mut buffer = [0; 64 * 1024];
-    let mut digest = Sha256::new();
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => digest.update(&buffer[..count]),
-            Err(_) => return false,
-        }
-    }
-    file.limit() == 1 && <[u8; 32]>::from(digest.finalize()) == SHA256
-}
 
 struct CaptureDirectory(PathBuf);
 

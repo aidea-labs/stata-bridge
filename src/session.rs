@@ -317,6 +317,10 @@ impl StataSession {
     ///
     /// Returns an error before sending the command if the worker did not
     /// advertise a compatible streaming protocol version.
+    /// A successful result contains the full captured output. Bridge limits
+    /// this capture to 8 MiB or 65,536 fragments. On Windows, a burst may
+    /// overflow Stata's default buffer before Bridge reads it, so text can
+    /// be lost without a capture-limit error.
     pub fn execute_streaming(
         &mut self,
         command: impl Into<String>,

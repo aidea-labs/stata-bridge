@@ -26,7 +26,7 @@ pub const fn native_graph_capture_available() -> bool {
 #[cfg(windows)]
 #[doc(hidden)]
 pub fn windows_graph_capture_verified(installation: &crate::discovery::StataInstallation) -> bool {
-    capture::verified_installation(installation)
+    crate::runtime::windows_identity::Candidate::open(installation).is_some()
 }
 
 /// Captures and diagnostics for exactly one numbered execution.
