@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.1.0](https://github.com/aidea-labs/stata-bridge/compare/v1.0.0...v1.1.0) (2027-01-02)
+
+
+### Features
+
+* **release:** enable Windows core distribution ([8ecfd70](https://github.com/aidea-labs/stata-bridge/commit/8ecfd70ef78a0aba5d216c394a444baa6fe54d80))
+* **windows:** capture Stata graphs through private temporary files ([#35](https://github.com/aidea-labs/stata-bridge/issues/35)) ([323d587](https://github.com/aidea-labs/stata-bridge/commit/323d587c4ebb96a7e353213e1042fb4ff5318c6d))
+* **windows:** discover installed Stata editions ([#32](https://github.com/aidea-labs/stata-bridge/issues/32)) ([7960a14](https://github.com/aidea-labs/stata-bridge/commit/7960a14be7b9d270cd419785046166fa2950607e))
+* **windows:** enable native streaming for verified StataNow/MP ([#36](https://github.com/aidea-labs/stata-bridge/issues/36)) ([c5a760a](https://github.com/aidea-labs/stata-bridge/commit/c5a760a4d81410e9880e22e361a5e1f6a73044c7))
+* **windows:** port worker IPC and process transport ([#34](https://github.com/aidea-labs/stata-bridge/issues/34)) ([a076e68](https://github.com/aidea-labs/stata-bridge/commit/a076e68cc31cfc04a75f03d51731b949fa1ccc49))
+* **windows:** support Windows Stata Bridge ([dc32ca4](https://github.com/aidea-labs/stata-bridge/commit/dc32ca42c8d074c4c5e7b0955b1209e0c275ac84))
+* **windows:** support Windows Stata Bridge ([#38](https://github.com/aidea-labs/stata-bridge/issues/38)) ([dc32ca4](https://github.com/aidea-labs/stata-bridge/commit/dc32ca42c8d074c4c5e7b0955b1209e0c275ac84))
+
+
+### Bug Fixes
+
+* **config:** isolate CLI and MCP configuration and history ([#37](https://github.com/aidea-labs/stata-bridge/issues/37)) ([34a6da9](https://github.com/aidea-labs/stata-bridge/commit/34a6da9650b0e6f691707f2bc1adc078c065c14b))
+* **windows:** port private execution artifacts and MCP startup checks ([#33](https://github.com/aidea-labs/stata-bridge/issues/33)) ([7c867a3](https://github.com/aidea-labs/stata-bridge/commit/7c867a3ff7f742b7f7c2b99f76f9c6883e4bc72b))
+
 ## 1.0.0 (2026-12-31)
 
 
