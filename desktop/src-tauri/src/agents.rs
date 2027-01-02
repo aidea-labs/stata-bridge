@@ -25,6 +25,8 @@ pub enum Agent {
     Codex,
     Claude,
     Deepseek,
+    Cursor,
+    Workbuddy,
 }
 
 impl Agent {
@@ -41,6 +43,8 @@ impl Agent {
             Self::Claude => dir("CLAUDE_CONFIG_DIR")
                 .unwrap_or_else(|| home.to_owned())
                 .join(".claude.json"),
+            Self::Cursor => home.join(".cursor/mcp.json"),
+            Self::Workbuddy => home.join(".workbuddy/mcp.json"),
             Self::Deepseek => dir("DSH_HOME")
                 .unwrap_or_else(|| home.join(".dsh"))
                 .join("profiles/desktop/cordis.patch.yml"),
@@ -166,7 +170,7 @@ fn codex(text: &str, command: &str) -> Result<Edit> {
     })
 }
 
-// Replace one JSON member without rewriting other Claude state, project entries or numbers.
+// Replace one JSON member without reformatting unrelated settings or changing large numbers.
 fn json_member(text: &str, key: &str, replacement: &str) -> Result<String> {
     let entries: BTreeMap<String, &RawValue> = serde_json::from_str(text).map_err(|_| INVALID)?;
     let mut out = text.to_owned();
@@ -205,7 +209,7 @@ fn launch_fields(config: &Value) -> Result<Value> {
     Ok(launch)
 }
 
-fn claude(text: &str, command: &str) -> Result<Edit> {
+fn json_mcp(agent: Agent, text: &str, command: &str) -> Result<Edit> {
     let input = if text.trim().is_empty() { "{}" } else { text };
     let root: BTreeMap<String, &RawValue> = serde_json::from_str(input).map_err(|_| INVALID)?;
     let section = root.get("mcpServers").map_or("{}", |value| value.get());
@@ -216,16 +220,27 @@ fn claude(text: &str, command: &str) -> Result<Edit> {
     let mut entry = String::from("{}");
     if let Some(raw) = entries.get(name) {
         entry = raw.get().to_owned();
-        old = Some(launch_fields(
-            &serde_json::from_str(&entry).map_err(|_| INVALID)?,
-        )?);
+        let config: Value = serde_json::from_str(&entry).map_err(|_| INVALID)?;
+        let mut fields = launch_fields(&config)?;
+        if matches!(agent, Agent::Cursor | Agent::Workbuddy) && config["disabled"] == true {
+            fields["disabled"] = json!(true);
+        }
+        old = Some(fields);
     }
-    let new = json!({"type":"stdio","command":command,"args":[]});
+    let mut new = json!({"command":command,"args":[]});
+    if !matches!(agent, Agent::Cursor) {
+        new["type"] = json!("stdio");
+    }
+    if old.as_ref().is_some_and(|prev| prev["disabled"] == true) {
+        new["disabled"] = json!(false);
+    }
     let show = |fields: Value| {
         serde_json::to_string_pretty(&json!({"mcpServers":{(name):fields}})).unwrap()
     };
     let changed = old.as_ref().is_none_or(|prev| {
-        prev["command"] != command || prev.get("args").is_some_and(|a| *a != json!([]))
+        prev["disabled"] == true
+            || prev["command"] != command
+            || prev.get("args").is_some_and(|a| *a != json!([]))
     });
     let content = if changed {
         for (k, v) in new.as_object().unwrap() {
@@ -251,15 +266,15 @@ fn plan(agent: Agent, path: &Path, command: &str) -> Result<(Preview, String)> {
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(_) => return Err("agentRead"),
     };
-    let render = match agent {
-        Agent::Codex => codex,
-        Agent::Claude => claude,
-        Agent::Deepseek => deepseek::edit,
+    let render = |source: &str| match agent {
+        Agent::Codex => codex(source, command),
+        Agent::Claude | Agent::Cursor | Agent::Workbuddy => json_mcp(agent, source, command),
+        Agent::Deepseek => deepseek::edit(source, command),
     };
-    let edit = render(&text, command)?;
+    let edit = render(&text)?;
     // Refuse to write unless the proposed file parses and is already a fixed point.
     if edit.content != text {
-        let verified = render(&edit.content, command)?;
+        let verified = render(&edit.content)?;
         if verified.content != edit.content {
             return Err(INVALID);
         }
@@ -356,9 +371,68 @@ mod tests {
     use super::*;
     const CMD: &str = "/Users/demo/Library/Application Support/Stata Bridge/current/stata-mcp";
 
+    const CLIENTS: [Agent; 5] = [
+        Agent::Codex,
+        Agent::Claude,
+        Agent::Deepseek,
+        Agent::Cursor,
+        Agent::Workbuddy,
+    ];
+
+    #[test]
+    fn cursor_and_workbuddy_only_change_the_user_stata_entry() {
+        for (agent, file) in [
+            (Agent::Cursor, ".cursor/mcp.json"),
+            (Agent::Workbuddy, ".workbuddy/mcp.json"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let path = agent.path(home.path());
+            assert_eq!(path, home.path().join(file));
+            let (preview, fresh) = plan(agent, &path, CMD).unwrap();
+            assert!(preview.cli.is_none());
+            assert!(preview.diff.contains(CMD));
+            let parsed: Value = serde_json::from_str(&fresh).unwrap();
+            let entry = &parsed["mcpServers"]["stata-mcp"];
+            assert_eq!(entry["command"], CMD);
+            assert_eq!(entry["args"], json!([]));
+            assert!(!path.exists());
+
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let original = r#"{"mcpServers":{"other":{"command":"unrelated"},"stata":{"command":"stata-cli","args":["mcp-server"],"env":{"X":"private"},"disabled":true}},"n":12345678901234567890}"#;
+            fs::write(&path, original).unwrap();
+            let preview = plan(agent, &path, CMD).unwrap().0;
+            assert!(!preview.configured);
+            assert!(!preview.diff.contains("private"));
+            assert!(!preview.diff.contains("unrelated"));
+            assert!(preview.diff.contains("disabled"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            let done = apply(agent, &path, CMD, &preview.revision).unwrap();
+            assert!(done.configured);
+            let updated = fs::read_to_string(&path).unwrap();
+            assert!(updated.contains("12345678901234567890"));
+            let parsed: Value = serde_json::from_str(&updated).unwrap();
+            let servers = &parsed["mcpServers"];
+            assert!(servers.get("stata-mcp").is_none());
+            assert_eq!(servers["other"]["command"], "unrelated");
+            assert_eq!(servers["stata"]["env"]["X"], "private");
+            assert_eq!(servers["stata"]["command"], CMD);
+            assert_eq!(servers["stata"]["disabled"], false);
+            assert_eq!(servers["stata"]["args"], json!([]));
+
+            for conflict in [
+                r#"{"mcpServers":{"stata":{"url":"https://example.org"}}}"#,
+                r#"{"mcpServers":{"stata":{},"stata-mcp":{}}}"#,
+            ] {
+                fs::write(&path, conflict).unwrap();
+                assert_eq!(plan(agent, &path, CMD).unwrap_err(), CONFLICT);
+                assert_eq!(fs::read_to_string(&path).unwrap(), conflict);
+            }
+        }
+    }
+
     #[test]
     fn dry_run_apply_and_repeat() {
-        for agent in [Agent::Codex, Agent::Claude, Agent::Deepseek] {
+        for agent in CLIENTS {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("missing/config");
             let preview = plan(agent, &path, CMD).unwrap().0;
@@ -384,7 +458,7 @@ mod tests {
 
     #[test]
     fn stale_or_invalid_configs_are_never_overwritten() {
-        for agent in [Agent::Codex, Agent::Claude, Agent::Deepseek] {
+        for agent in CLIENTS {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("config");
             let preview = plan(agent, &path, CMD).unwrap().0;
@@ -413,7 +487,7 @@ mod tests {
         assert!(!edit.before.unwrap().contains("secret"));
         assert!(!edit.after.contains("secret"));
         let original = r#"{"unrelated":[ 12345678901234567890 ],"mcpServers":{"other":{"command":"something"},"stata":{"command":"stata-cli","args":["mcp-server"],"env":{"X":"secret"}}}}"#;
-        let edit = claude(original, CMD).unwrap();
+        let edit = json_mcp(Agent::Claude, original, CMD).unwrap();
         assert!(
             edit.content
                 .starts_with(r#"{"unrelated":[ 12345678901234567890 ]"#)
@@ -424,7 +498,8 @@ mod tests {
         assert!(!edit.before.unwrap().contains("secret"));
         assert!(!edit.after.contains("secret"));
         assert!(
-            claude(
+            json_mcp(
+                Agent::Claude,
                 r#"{"mcpServers":{"stata":{"url":"https://example.org"}}}"#,
                 CMD
             )

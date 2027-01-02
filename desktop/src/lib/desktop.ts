@@ -1,3 +1,4 @@
+import type { Client } from "./agents";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type HomeAction =
@@ -18,7 +19,7 @@ export type ExternalInstall = {
   method: "local" | "cargo" | "dist" | "unknown";
   source: string | null;
 };
-export type Agent = "codex" | "claude" | "deepseek";
+export type Agent = Client["id"];
 export type AgentPreview = {
   path: string;
   revision: string;

@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { Bot, Check, ChevronDown, Copy, Play, Terminal } from "lucide-react";
-import { clients } from "@/lib/agents";
+import { useClients, type Client } from "@/lib/agents";
 import { AgentCard } from "@/components/common/AgentCard";
 import { CommandOutput } from "@/components/common/CommandOutput";
 import { ConfigDiff } from "@/components/common/ConfigDiff";
@@ -66,7 +66,7 @@ function Troubleshoot({
   command,
   problem,
 }: {
-  client: (typeof clients)[number];
+  client: Client;
   command: string;
   problem: string;
 }) {
@@ -74,7 +74,7 @@ function Troubleshoot({
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<"opening" | "sent" | "failed">();
   const prompt = t.agentTrouble(client.name, command, problem);
-  const canLaunch = client.id !== "deepseek" && problem !== t.agentMissing;
+  const canLaunch = client.cli && problem !== t.agentMissing;
   async function send() {
     setState("opening");
     try {
@@ -118,17 +118,11 @@ function Troubleshoot({
   );
 }
 
-function ClientSetup({
-  client,
-  command,
-}: {
-  client: (typeof clients)[number];
-  command: string;
-}) {
+function ClientSetup({ client, command }: { client: Client; command: string }) {
   const t = useText();
   const agent: Agent = client.id;
   const diffId = useId();
-  const [expanded, setExpanded] = useState(agent !== "deepseek");
+  const [expanded, setExpanded] = useState(client.cli);
   const [view, setView] = useState<AgentPreview>();
   const [error, setError] = useState<ReturnType<typeof agentError>>();
   const [attempt, setAttempt] = useState(0);
@@ -221,12 +215,12 @@ function ClientSetup({
         <img
           src={client.icon}
           alt=""
-          className={agent === "codex" ? "dark:invert" : undefined}
+          className={client.monochrome ? "dark:invert" : undefined}
         />
       }
       action={
         <div className="flex items-center gap-1">
-          {agent === "deepseek" && view && !view.configured && (
+          {!client.cli && view && !view.configured && (
             <Button
               variant="ghost"
               aria-expanded={expanded}
@@ -320,6 +314,7 @@ function OtherClients({ command }: { command: string }) {
 }
 
 export function AgentsView() {
+  const clients = useClients();
   const t = useText();
   const [command, setCommand] = useState<string | null>();
   useEffect(() => {

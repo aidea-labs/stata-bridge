@@ -57,13 +57,13 @@ beforeEach(() => {
     before: agent === "deepseek" ? "old stata-cli" : null,
     after: "new " + agent + " configuration",
     cli:
-      agent === "deepseek"
-        ? null
-        : agent + " mcp add stata-mcp -- /test/current/stata-mcp",
+      agent === "codex" || agent === "claude"
+        ? agent + " mcp add stata-mcp -- /test/current/stata-mcp"
+        : null,
     diff:
-      agent === "deepseek"
-        ? "@@ -1 +1 @@\n-old stata-cli\n+new deepseek configuration\n"
-        : "",
+      agent === "codex" || agent === "claude"
+        ? ""
+        : "@@ -1 +1 @@\n-old stata-cli\n+new " + agent + " configuration\n",
   }));
   vi.mocked(desktop.configuration).mockResolvedValue(empty);
   vi.mocked(desktop.discover).mockResolvedValue([stata]);
@@ -453,6 +453,55 @@ it("previews commands and a unified diff, then applies only the Harness patch", 
   expect(card.getByText("Configured")).toBeTruthy();
   expect(desktop.runAgent).not.toHaveBeenCalled();
 });
+it("previews and applies Cursor without exposing WorkBuddy in English", async () => {
+  const { user, card } = await agentPage("Cursor");
+  expect(screen.queryByText("WorkBuddy")).toBeNull();
+  expect(desktop.previewAgent).not.toHaveBeenCalledWith("workbuddy");
+  expect(card.queryByRole("button", { name: "Run" })).toBeNull();
+  await user.click(
+    card.getByRole("button", { name: "Launch settings", expanded: false }),
+  );
+  expect(card.getByText("+new cursor configuration")).toBeTruthy();
+  expect(desktop.applyAgent).not.toHaveBeenCalled();
+  vi.mocked(desktop.applyAgent).mockResolvedValue(done);
+  await user.click(card.getByRole("button", { name: "Apply" }));
+  expect(desktop.applyAgent).toHaveBeenCalledExactlyOnceWith(
+    "cursor",
+    "rev-cursor",
+  );
+  expect(card.getByText("Configured")).toBeTruthy();
+  expect(desktop.runAgent).not.toHaveBeenCalled();
+});
+
+it("adds WorkBuddy in Chinese, hides it again in English and leaves Cursor available", async () => {
+  const user = await settings();
+  await user.click(screen.getByRole("combobox", { name: "Language" }));
+  await user.click(await screen.findByRole("option", { name: "简体中文" }));
+  await user.click(nav("智能体"));
+  const card = within(await screen.findByRole("region", { name: "WorkBuddy" }));
+  expect(screen.getByRole("region", { name: "Cursor" })).toBeTruthy();
+  await user.click(
+    card.getByRole("button", { name: "启动配置差异", expanded: false }),
+  );
+  expect(card.getByText("+new workbuddy configuration")).toBeTruthy();
+  vi.mocked(desktop.applyAgent).mockResolvedValue(done);
+  await user.click(card.getByRole("button", { name: "应用" }));
+  expect(desktop.applyAgent).toHaveBeenCalledExactlyOnceWith(
+    "workbuddy",
+    "rev-workbuddy",
+  );
+  expect(card.getByText("已配置")).toBeTruthy();
+  expect(desktop.runAgent).not.toHaveBeenCalled();
+  await user.click(nav("设置"));
+  await user.click(screen.getByRole("combobox", { name: "语言" }));
+  await user.click(await screen.findByRole("option", { name: "English" }));
+  vi.mocked(desktop.previewAgent).mockClear();
+  await user.click(nav("Agents"));
+  expect(await screen.findByRole("region", { name: "Cursor" })).toBeTruthy();
+  expect(screen.queryByText("WorkBuddy")).toBeNull();
+  expect(desktop.previewAgent).not.toHaveBeenCalledWith("workbuddy");
+});
+
 it("blocks a stale preview and requires a fresh check", async () => {
   vi.mocked(desktop.applyAgent).mockRejectedValue("agentChanged");
   const { user, card } = await agentPage("DeepSeek Harness");

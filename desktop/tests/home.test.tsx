@@ -74,14 +74,40 @@ it("shows the effective installation and distinguishes configured, missing and o
     ["OpenAI Codex", "Configured"],
     ["Claude Code", "Not configured"],
     ["DeepSeek Harness", "Different configuration"],
+    ["Cursor", "Not configured"],
   ]) {
     expect(screen.getByText(client).closest("li")?.textContent).toContain(
       status,
     );
   }
+  expect(screen.queryByText("WorkBuddy")).toBeNull();
+  expect(desktop.previewAgent).not.toHaveBeenCalledWith("workbuddy");
   expect(desktop.homeAction).not.toHaveBeenCalled();
   await userEvent.click(screen.getByRole("button", { name: "Manage agents" }));
   expect(screen.getByRole("main", { name: "Agents" })).toBeTruthy();
+});
+it("includes WorkBuddy on Home when following a Chinese system language", async () => {
+  const language = vi
+    .spyOn(navigator, "language", "get")
+    .mockReturnValue("zh-CN");
+  try {
+    localStorage.setItem(
+      "stata-bridge.desktop.preferences",
+      JSON.stringify({ autoCheck: false, language: "system" }),
+    );
+    vi.mocked(desktop.previewAgent).mockImplementation(async (agent) => ({
+      ...empty,
+      configured: agent === "workbuddy",
+    }));
+    render(<AppLayout />);
+    expect(await screen.findByText("已配置")).toBeTruthy();
+    expect(screen.getByText("WorkBuddy").closest("li")?.textContent).toContain(
+      "已配置",
+    );
+    expect(screen.getByText("Cursor")).toBeTruthy();
+  } finally {
+    language.mockRestore();
+  }
 });
 it("routes users to Discovery if there is no usable Stata", async () => {
   vi.mocked(desktop.activeStata).mockResolvedValue(null);

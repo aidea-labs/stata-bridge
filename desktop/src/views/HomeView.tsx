@@ -12,7 +12,7 @@ import github from "@lobehub/icons-static-svg/icons/github.svg";
 import { version } from "../../package.json";
 import { PathText, SettingsPage } from "@/components/common/SettingsPage";
 import { Button } from "@/components/ui/button";
-import { clients } from "@/lib/agents";
+import { useClients, type Client } from "@/lib/agents";
 import {
   desktop,
   type Agent,
@@ -38,7 +38,7 @@ async function statusFor(agent: Agent): Promise<ClientStatus> {
   }
 }
 
-function useOverview() {
+function useOverview(clients: readonly Client[]) {
   const [stata, setStata] = useState<Installation | null>();
   const [error, setError] = useState<"readConfig" | "scanError">();
   const [statuses, setStatuses] = useState<ClientStatus[]>([]);
@@ -77,7 +77,7 @@ function useOverview() {
       active = false;
       window.removeEventListener("focus", refresh);
     };
-  }, [refreshKey]);
+  }, [clients, refreshKey]);
   return {
     stata,
     error,
@@ -97,7 +97,8 @@ export function HomeView({
   onOpen: (action: HomeAction) => Promise<void>;
 }) {
   const t = useText();
-  const { stata, error, statuses, loading, refresh } = useOverview();
+  const clients = useClients();
+  const { stata, error, statuses, loading, refresh } = useOverview(clients);
   const [launching, setLaunching] = useState(false);
   async function launch() {
     setLaunching(true);
@@ -201,7 +202,7 @@ export function HomeView({
               >
                 <img
                   className={
-                    client.id === "codex" ? "size-5 dark:invert" : "size-5"
+                    client.monochrome ? "size-5 dark:invert" : "size-5"
                   }
                   src={client.icon}
                   alt=""

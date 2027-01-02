@@ -21,7 +21,7 @@ fn tool(agent: Agent) -> Option<&'static str> {
     match agent {
         Agent::Codex => Some("codex"),
         Agent::Claude => Some("claude"),
-        Agent::Deepseek => None,
+        Agent::Deepseek | Agent::Cursor | Agent::Workbuddy => None,
     }
 }
 

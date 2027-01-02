@@ -298,6 +298,7 @@ const zh: typeof en = {
 export type Language = "system" | "en" | "zh-CN";
 export const LanguageContext = createContext(en);
 export const useText = () => useContext(LanguageContext);
+export const useIsChinese = () => useText() === zh;
 
 export function useLanguage(language: Language) {
   const [system, setSystem] = useState(navigator.language);
