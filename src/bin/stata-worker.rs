@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -9,11 +8,13 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery, StataEdition, StataInstallation};
-use stata_bridge::graphics::{GraphFailure, WorkerGraphics};
+#[cfg(windows)]
+use stata_bridge::graphics::windows_graph_capture_verified;
+use stata_bridge::graphics::{GraphFailure, WorkerGraphics, native_graph_capture_available};
 use stata_bridge::ipc::read_message;
 use stata_bridge::protocol::*;
 use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
-use stata_bridge::worker::{set_nonblocking, write_worker_message};
+use stata_bridge::worker::{protocol_streams, set_nonblocking, write_worker_message};
 
 #[path = "stata-worker/outbox.rs"]
 mod outbox;
@@ -78,24 +79,6 @@ fn response(id: RequestId, result: ResponseResult) -> WorkerMessage {
     })
 }
 
-fn protocol_streams() -> io::Result<(File, File)> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let input = stdin.as_fd().try_clone_to_owned()?;
-    let output = stdout.as_fd().try_clone_to_owned()?;
-    let null = File::options().read(true).write(true).open("/dev/null")?;
-
-    // Reserve the close-on-exec copies for IPC before loading Stata.
-    // Native code cannot consume requests or print into the protocol pipe
-    // through stdin or stdout. Command output comes from Stata's buffer.
-    for fd in [stdin.as_raw_fd(), stdout.as_raw_fd()] {
-        if unsafe { libc::dup2(null.as_raw_fd(), fd) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok((File::from(input), File::from(output)))
-}
-
 fn error(code: &str, message: impl Into<String>) -> ResponseResult {
     ResponseResult::Error {
         code: code.into(),
@@ -153,10 +136,13 @@ fn control(
                     continue;
                 }
                 if !streaming_supported {
-                    connection.respond(id, error(
-                        "streaming_not_supported",
-                        "Streaming requires the verified macOS ARM64 StataNow MP 19.5.015 library",
-                    ));
+                    connection.respond(
+                        id,
+                        error(
+                            "streaming_not_supported",
+                            "Streaming requires a verified StataNow/MP 19.5 runtime build",
+                        ),
+                    );
                     continue;
                 }
                 true
@@ -326,10 +312,67 @@ fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
         .ok_or_else(|| "Stata installation not found".into())
 }
 
+fn ready(pid: u32, streaming: bool, stream_version: u32, graphics: bool) -> WorkerMessage {
+    WorkerMessage::Event(Event {
+        version: PROTOCOL_VERSION,
+        streaming: Some(streaming),
+        streaming_protocol_version: streaming.then_some(stream_version),
+        graphics_protocol_version: graphics.then_some(GRAPHICS_PROTOCOL_VERSION),
+        event: EventKind::Ready { pid },
+    })
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn ready_has_no_optional_protocols_when_the_runtime_is_unverified() {
+        let WorkerMessage::Event(event) =
+            ready(42, false, JOURNAL_STREAMING_PROTOCOL_VERSION, false)
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(event.streaming, Some(false));
+        assert_eq!(event.streaming_protocol_version, None);
+        assert_eq!(event.graphics_protocol_version, None);
+        assert!(matches!(event.event, EventKind::Ready { pid: 42 }));
+    }
+
+    #[test]
+    fn verified_graphics_can_be_advertised_without_native_streaming() {
+        let WorkerMessage::Event(event) =
+            ready(42, false, JOURNAL_STREAMING_PROTOCOL_VERSION, true)
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(event.streaming, Some(false));
+        assert_eq!(event.streaming_protocol_version, None);
+        assert_eq!(
+            event.graphics_protocol_version,
+            Some(GRAPHICS_PROTOCOL_VERSION)
+        );
+    }
+
+    #[test]
+    fn verified_streaming_can_be_advertised_without_native_graph_capture() {
+        let WorkerMessage::Event(event) = ready(42, true, STREAMING_PROTOCOL_VERSION, false) else {
+            panic!("expected Ready");
+        };
+        assert_eq!(
+            event.streaming_protocol_version,
+            Some(STREAMING_PROTOCOL_VERSION)
+        );
+        assert_eq!(event.graphics_protocol_version, None);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (input, mut output) = protocol_streams()?;
+    let (input, mut output) = unsafe { protocol_streams()? };
     set_nonblocking(&output)?;
     let installation = installation()?;
+    #[cfg(windows)]
+    let graphics_verified = windows_graph_capture_verified(&installation);
 
     // The main thread owns Stata from initialization through shutdown.
     // Configure its process environment before starting the control thread.
@@ -340,6 +383,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string());
 
     let streaming = runtime.supports_streaming();
+    #[cfg(not(windows))]
+    let graphics_verified = streaming;
     // A normal SDK worker only offers v1. The CLI opts in before startup;
     // each command must explicitly select the offered version as well.
     let journal = std::env::args_os()
@@ -350,21 +395,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         STREAMING_PROTOCOL_VERSION
     };
-    // The pipe paths and native commands were verified on the same installed
-    // runtime used by the streaming capability check.
+    // Unix graphics use the same verified runtime as streaming. Windows
+    // uses private files and its own verified Stata build.
     let mut session_id = [0; 16];
-    let graphics = streaming && getrandom::fill(&mut session_id).is_ok();
+    let graphics = graphics_verified
+        && native_graph_capture_available()
+        && getrandom::fill(&mut session_id).is_ok();
     let connection = Arc::new(Connection::default());
     connection.outbox.task(
-        WorkerMessage::Event(Event {
-            version: PROTOCOL_VERSION,
-            streaming: Some(streaming),
-            streaming_protocol_version: streaming.then_some(stream_version),
-            graphics_protocol_version: graphics.then_some(GRAPHICS_PROTOCOL_VERSION),
-            event: EventKind::Ready {
-                pid: std::process::id(),
-            },
-        }),
+        ready(std::process::id(), streaming, stream_version, graphics),
         false,
     );
     let writer = thread::Builder::new()

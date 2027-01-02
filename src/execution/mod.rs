@@ -415,25 +415,63 @@ impl Drop for RunSession {
 
 /// Build a Stata `do` command for a literal file path.
 pub fn do_command(path: &Path) -> Result<String> {
-    let literal = path
-        .to_str()
-        .filter(|value| {
-            !value.is_empty()
-                && !value.contains(['"', '`', '$', '\\'])
-                && !value.chars().any(char::is_control)
-        })
-        .ok_or_else(|| {
-            format!(
-                "Cannot pass do-file path literally to Stata: {}",
-                path.display()
-            )
-        })?;
+    let invalid = || {
+        format!(
+            "Cannot pass do-file path literally to Stata: {}",
+            path.display()
+        )
+    };
+    #[cfg(windows)]
+    let literal = crate::runtime::windows_stata_path(path)
+        .map(|path| path.replace('\\', "/"))
+        .ok_or_else(&invalid)?;
+    #[cfg(not(windows))]
+    let literal = path.to_str().ok_or_else(&invalid)?;
+    if literal.is_empty()
+        || literal.contains(['"', '`', '$', '\\'])
+        || literal.chars().any(char::is_control)
+    {
+        return Err(invalid().into());
+    }
     Ok(format!("do \"{literal}\""))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_do_paths_keep_spaces_unicode_and_volume_names() {
+        for (input, expected) in [
+            (r"folder name\数据.do", "do \"folder name/数据.do\""),
+            (r"C:\work dir\数据.do", "do \"C:/work dir/数据.do\""),
+            (r"\\?\C:\work dir\数据.do", "do \"C:/work dir/数据.do\""),
+            (
+                r"\\?\UNC\server\share\job.do",
+                "do \"//server/share/job.do\"",
+            ),
+        ] {
+            assert_eq!(do_command(Path::new(input)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn do_paths_reject_stata_syntax_and_control_characters() {
+        for input in ["", "a\"b.do", "a`b.do", "$name.do", "a\nb.do"] {
+            assert!(do_command(Path::new(input)).is_err());
+        }
+        #[cfg(windows)]
+        for input in [
+            r"\\?\C:\folder.\job.do",
+            r"\\?\C:\data\NUL.do",
+            r"\\?\Volume{volume-id}\job.do",
+        ] {
+            assert!(do_command(Path::new(input)).is_err());
+        }
+        #[cfg(unix)]
+        assert!(do_command(Path::new(r"a\b.do")).is_err());
+    }
 
     #[test]
     fn cancellation_persists_between_commands() {

@@ -111,7 +111,9 @@ pub(super) fn run(args: RunArgs) -> Result<()> {
         None => env::current_dir()?,
     };
     let stata = installation()?;
-    let worker = env::current_exe()?.with_file_name("stata-worker");
+    let worker = env::current_exe()?
+        .with_file_name("stata-worker")
+        .with_extension(env::consts::EXE_EXTENSION);
     if !worker.is_file() {
         return Err(format!(
             "Install stata-worker alongside stata-cli: {}",

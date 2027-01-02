@@ -3,7 +3,6 @@ mod http;
 use std::{
     borrow::Cow,
     env, io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
@@ -17,6 +16,7 @@ use crate::{
         ExecutionError, ExportFormat, RunFailure, RunHistory, RunInterrupt, RunOptions, RunSession,
         RunStatus, SubmittedBatch, command_transcript,
     },
+    fs_security::executable_file,
     help::HelpCatalog,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -497,10 +497,7 @@ impl StataMcp {
 
     fn select_stata() -> io::Result<StataInstallation> {
         let usable = |stata: &StataInstallation| {
-            stata
-                .executable
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            executable_file(&stata.executable)
                 && stata.library.as_ref().is_some_and(|lib| lib.is_file())
         };
         let from_path = |path: &Path, source: &str| {
@@ -565,7 +562,8 @@ impl WorkerState {
     fn start_worker(&self) -> Result<RunSession, ExecutionError> {
         let executable = env::current_exe()
             .map_err(|e| StataError::WorkerStart(e.into()))?
-            .with_file_name("stata-worker");
+            .with_file_name("stata-worker")
+            .with_extension(env::consts::EXE_EXTENSION);
         if !executable.is_file() {
             return Err(StataError::WorkerStart(
                 io::Error::new(

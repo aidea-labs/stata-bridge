@@ -1,10 +1,25 @@
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, BufRead, BufReader};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{self, Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::process::{ChildStdin as WorkerInput, ChildStdout as WorkerOutput};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod stdio;
+pub use stdio::protocol_streams;
+
+#[cfg(windows)]
+mod windows_pipe;
+#[cfg(windows)]
+use windows_pipe::Pipe as WorkerInput;
+#[cfg(windows)]
+use windows_pipe::Pipe as WorkerOutput;
 
 use crate::discovery::StataInstallation;
 use crate::ipc::{append_frame, decode_frame, end_of_input, write_message};
@@ -23,13 +38,13 @@ pub struct StataWorker {
 
 /// The sending half of a worker connection, borrowed through [StataWorker::split_io].
 pub struct StataWorkerSender {
-    input: Option<ChildStdin>,
+    input: Option<WorkerInput>,
     used: bool,
 }
 
 /// The receiving half of a worker connection, borrowed through [StataWorker::split_io].
 pub struct StataWorkerReceiver {
-    output: BufReader<ChildStdout>,
+    output: BufReader<WorkerOutput>,
     partial: Vec<u8>,
     oversized: bool,
     pending: VecDeque<WorkerMessage>,
@@ -85,6 +100,11 @@ impl StataWorker {
             // CLI handles terminal interrupts and forwards to the selected task.
             #[cfg(unix)]
             std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut command,
+                windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+            );
         }
         command
             .env(
@@ -123,26 +143,16 @@ impl StataWorker {
     /// Spawn a configured command as a worker, replacing its stdio settings.
     ///
     /// This allows setting the child's environment and working directory.
+    #[cfg(unix)]
     pub fn spawn_command(command: &mut Command) -> io::Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
-        let worker = Self {
-            sender: StataWorkerSender {
-                input: child.stdin.take(),
-                used: false,
-            },
-            receiver: Some(StataWorkerReceiver {
-                output: BufReader::new(child.stdout.take().expect("piped worker stdout")),
-                partial: Vec::new(),
-                oversized: false,
-                pending: VecDeque::new(),
-            }),
-            ready: None,
-            child,
-        };
+        let input = child.stdin.take().expect("piped worker stdin");
+        let output = child.stdout.take().expect("piped worker stdout");
+        let worker = Self::from_child(child, input, output);
         // The worker owns the process before pipe setup, so Drop reaps it
         // if either setup step fails.
         set_nonblocking(worker.sender.input.as_ref().expect("piped worker stdin"))?;
@@ -155,6 +165,39 @@ impl StataWorker {
                 .get_ref(),
         )?;
         Ok(worker)
+    }
+
+    /// Spawn with overlapped host pipes and ordinary child stdin/stdout.
+    #[cfg(windows)]
+    pub fn spawn_command(command: &mut Command) -> io::Result<Self> {
+        let (input, child_input) = windows_pipe::pair(false)?;
+        let (output, child_output) = windows_pipe::pair(true)?;
+        let child = command
+            .stdin(Stdio::from(child_input))
+            .stdout(Stdio::from(child_output))
+            .stderr(Stdio::inherit())
+            .spawn();
+        // Command retains its configured handles after spawn. Keeping either
+        // peer here would prevent the worker or the host from observing EOF.
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        Ok(Self::from_child(child?, input, output))
+    }
+
+    fn from_child(child: Child, input: WorkerInput, output: WorkerOutput) -> Self {
+        Self {
+            child,
+            sender: StataWorkerSender {
+                input: Some(input),
+                used: false,
+            },
+            receiver: Some(StataWorkerReceiver {
+                output: BufReader::new(output),
+                partial: Vec::new(),
+                oversized: false,
+                pending: VecDeque::new(),
+            }),
+            ready: None,
+        }
     }
 
     /// Return the worker process ID.
@@ -320,8 +363,9 @@ impl StataWorkerSender {
 
     /// Send a JSON Lines request, returning TimedOut if the pipe stalls.
     ///
-    /// A failed partial write closes stdin to avoid sending another request
-    /// on the same line. A timeout before any bytes are written leaves it open.
+    /// A partial write or a write with uncertain completion closes stdin to
+    /// avoid sending another request on the same line. A timeout before the
+    /// first I/O attempt leaves it open.
     /// A write failure does not establish whether the worker acted on a request.
     pub fn send_request(&mut self, request: &Request, timeout: Duration) -> io::Result<()> {
         if request.version != PROTOCOL_VERSION {
@@ -454,10 +498,16 @@ impl StataWorkerReceiver {
                 "worker connection exceeded the IPC frame limit",
             ));
         }
+        #[cfg(unix)]
         let fd = self.output.get_ref().as_raw_fd();
+        #[cfg(windows)]
+        {
+            self.output.get_mut().deadline = *deadline;
+        }
         loop {
             let data = match self.output.fill_buf() {
                 Ok(data) => data,
+                #[cfg(unix)]
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     deadline.poll(fd, libc::POLLIN)?;
                     continue;
@@ -504,6 +554,7 @@ impl StataWorkerReceiver {
 }
 
 #[doc(hidden)]
+#[cfg(unix)]
 pub fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
     let fd = pipe.as_raw_fd();
     // Only the parent's end of each pipe is configured here.
@@ -514,6 +565,13 @@ pub fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn set_nonblocking(pipe: &std::fs::File) -> io::Result<()> {
+    windows_pipe::prepare_child_output(pipe)
+}
+
+#[derive(Clone, Copy)]
 struct Deadline {
     start: Instant,
     timeout: Duration,
@@ -538,6 +596,7 @@ impl Deadline {
         Ok(remaining)
     }
 
+    #[cfg(unix)]
     fn poll(&self, fd: RawFd, events: libc::c_short) -> io::Result<()> {
         let mut descriptor = libc::pollfd {
             fd,
@@ -562,8 +621,27 @@ impl Deadline {
 
 /// Write a worker message to an already configured nonblocking pipe.
 #[doc(hidden)]
+#[cfg(unix)]
 pub fn write_worker_message(
     pipe: &mut (impl Write + AsRawFd),
+    message: &WorkerMessage,
+    timeout: Duration,
+) -> io::Result<()> {
+    write_message(
+        &mut TimedWriter {
+            pipe,
+            deadline: Deadline::new(timeout),
+            started: false,
+        },
+        message,
+    )
+}
+
+/// Write on the worker's detached copy of its original stdout.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn write_worker_message(
+    pipe: &mut std::fs::File,
     message: &WorkerMessage,
     timeout: Duration,
 ) -> io::Result<()> {
@@ -583,6 +661,7 @@ struct TimedWriter<'a, W> {
     started: bool,
 }
 
+#[cfg(unix)]
 impl<W: Write + AsRawFd> Write for TimedWriter<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         loop {
