@@ -61,6 +61,10 @@ path = "src/main.rs"
 name = "stata-mcp"
 path = "src/bin/stata-mcp.rs"
 
+[[test]]
+name = "worker_transport"
+harness = false
+
 [profile.dist]
 inherits = "release"
 lto = "thin"

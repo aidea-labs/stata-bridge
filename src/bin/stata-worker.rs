@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -13,7 +12,7 @@ use stata_bridge::graphics::{GraphFailure, WorkerGraphics};
 use stata_bridge::ipc::read_message;
 use stata_bridge::protocol::*;
 use stata_bridge::runtime::{StataInterruptHandle, StataRuntime};
-use stata_bridge::worker::{set_nonblocking, write_worker_message};
+use stata_bridge::worker::{protocol_streams, set_nonblocking, write_worker_message};
 
 #[path = "stata-worker/outbox.rs"]
 mod outbox;
@@ -76,24 +75,6 @@ fn response(id: RequestId, result: ResponseResult) -> WorkerMessage {
         id,
         result,
     })
-}
-
-fn protocol_streams() -> io::Result<(File, File)> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let input = stdin.as_fd().try_clone_to_owned()?;
-    let output = stdout.as_fd().try_clone_to_owned()?;
-    let null = File::options().read(true).write(true).open("/dev/null")?;
-
-    // Reserve the close-on-exec copies for IPC before loading Stata.
-    // Native code cannot consume requests or print into the protocol pipe
-    // through stdin or stdout. Command output comes from Stata's buffer.
-    for fd in [stdin.as_raw_fd(), stdout.as_raw_fd()] {
-        if unsafe { libc::dup2(null.as_raw_fd(), fd) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok((File::from(input), File::from(output)))
 }
 
 fn error(code: &str, message: impl Into<String>) -> ResponseResult {
@@ -327,7 +308,7 @@ fn installation() -> Result<StataInstallation, Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (input, mut output) = protocol_streams()?;
+    let (input, mut output) = unsafe { protocol_streams()? };
     set_nonblocking(&output)?;
     let installation = installation()?;
 

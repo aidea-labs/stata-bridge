@@ -562,7 +562,8 @@ impl WorkerState {
     fn start_worker(&self) -> Result<RunSession, ExecutionError> {
         let executable = env::current_exe()
             .map_err(|e| StataError::WorkerStart(e.into()))?
-            .with_file_name("stata-worker");
+            .with_file_name("stata-worker")
+            .with_extension(env::consts::EXE_EXTENSION);
         if !executable.is_file() {
             return Err(StataError::WorkerStart(
                 io::Error::new(

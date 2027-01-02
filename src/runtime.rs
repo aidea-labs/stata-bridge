@@ -3,6 +3,11 @@ use std::io;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
+#[cfg(windows)]
+use std::{
+    borrow::Cow,
+    path::{Component, Path, Prefix},
+};
 
 use crate::discovery::StataInstallation;
 use crate::ffi::{
@@ -92,6 +97,48 @@ pub struct StataResult {
     pub output: String,
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_stata_path(path: &Path) -> Option<Cow<'_, str>> {
+    let text = path.to_str()?;
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Some(Cow::Borrowed(text));
+    };
+    let ordinary = match prefix.kind() {
+        Prefix::VerbatimDisk(_) if path.has_root() => Cow::Borrowed(&text[4..]),
+        Prefix::VerbatimUNC(_, _) => Cow::Owned(format!(r"\\{}", &text[8..])),
+        Prefix::VerbatimDisk(_) | Prefix::Verbatim(_) | Prefix::DeviceNS(_) => return None,
+        _ => return Some(Cow::Borrowed(text)),
+    };
+    // Ordinary Win32 paths can reinterpret names that are literal in the
+    // extended namespace. Reject those instead of changing which file is used.
+    for component in components {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name.to_str()?,
+            _ => return None,
+        };
+        let stem = name.split('.').next()?.trim_end_matches(' ');
+        let device = stem.to_ascii_uppercase();
+        let reserved = matches!(
+            device.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|&prefix| {
+            device.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(suffix.as_bytes(), [b'1'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+            })
+        });
+        if name.ends_with([' ', '.'])
+            || name.contains(['/', ':', '<', '>', '"', '|', '?', '*'])
+            || name.chars().any(char::is_control)
+            || reserved
+        {
+            return None;
+        }
+    }
+    Some(ordinary)
+}
+
 impl StataRuntime {
     /// Create a new Stata runtime without initializing it.
     ///
@@ -108,9 +155,16 @@ impl StataRuntime {
             .as_ref()
             .ok_or("Stata dynamic library not found")?;
 
-        // Configure the Stata installation directory.
+        // Stata's Windows runtime expects an ordinary path in SYSDIR_STATA.
+        #[cfg(windows)]
+        let install_dir = windows_stata_path(&installation.install_dir)
+            .ok_or("Stata installation directory is not representable as a Windows path")?;
+        #[cfg(windows)]
+        let install_dir = Path::new(&*install_dir);
+        #[cfg(not(windows))]
+        let install_dir = installation.install_dir.as_path();
         unsafe {
-            std::env::set_var("SYSDIR_STATA", &installation.install_dir);
+            std::env::set_var("SYSDIR_STATA", install_dir);
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

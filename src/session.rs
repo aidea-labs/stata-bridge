@@ -1300,94 +1300,10 @@ fn remaining(start: Instant, timeout: Duration) -> Duration {
     timeout.saturating_sub(start.elapsed())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod journal_tests {
     use super::*;
-    use std::process::Command;
 
-    // Check negotiation and final-frame verification without a Stata license.
-    fn fixture(ending: &str) -> StataSession {
-        let mut worker = Command::new("/bin/sh");
-        worker.arg("-c").arg(r#"
-printf '%s\n' '{"kind":"event","message":{"version":1,"event":"ready","data":{"pid":'"$$"'},"streaming":true,"streaming_protocol_version":2}}'
-IFS= read -r request || exit 17
-case "$request" in
-    *'"method":"execute_streaming"'*'"streaming_protocol_version":2'*) ;;
-    *) exit 18 ;;
-esac
-printf '%s\n' '{"kind":"event","message":{"version":1,"event":"task_started","data":{"task_id":1}}}'
-printf '%s\n' '{"kind":"event","message":{"version":1,"event":"output_chunk","data":{"task_id":1,"sequence":0,"output":"alpha"}}}'
-printf '%s\n' "$1"
-IFS= read -r shutdown || exit 19
-printf '%s\n' '{"kind":"response","message":{"version":1,"id":2,"type":"shutdown_accepted"}}'
-"#).arg("fixture").arg(ending);
-        StataSession::new(StataWorker::spawn_command(&mut worker).unwrap()).unwrap()
-    }
-
-    fn completion(receipt: &str, end: bool) -> String {
-        let mut frames = String::new();
-        if end {
-            frames.push_str(r#"{"kind":"event","message":{"version":1,"event":"output_end","data":{"task_id":1,"next_sequence":1}}}"#);
-            frames.push('\n');
-        }
-        frames.push_str(
-            &serde_json::json!({
-                "kind":"response","message":{"version":1,"id":1,"type":"execution",
-                "data":{"task_id":1,"return_code":111,"output":receipt}}
-            })
-            .to_string(),
-        );
-        frames
-    }
-
-    #[test]
-    fn journal_checks_end_and_digest_and_preserves_return_code() {
-        let digest: [u8; 32] = Sha256::digest(b"alpha").into();
-        let receipt = journal_receipt(5, digest);
-        for ending in [
-            completion(&receipt, false),
-            completion(&journal_receipt(4, digest), true),
-            completion(&journal_receipt(5, [0; 32]), true),
-            completion("alpha", true),
-        ] {
-            let mut session = fixture(&ending);
-            let (task, _) = session.execute_journaled("test".into()).unwrap();
-            assert!(matches!(task.wait(), Err(StataError::Protocol(_))));
-        }
-
-        let mut session = fixture(&completion(&receipt, true));
-        assert!(session.supports_journal_streaming());
-        assert!(!session.supports_streaming());
-        assert!(matches!(
-            session.execute_streaming("must not run"),
-            Err(StataError::WorkerRejected { .. })
-        ));
-        let (task, mut stream) = session.execute_journaled("test".into()).unwrap();
-        assert_eq!(stream.next_chunk().unwrap().unwrap().output, "alpha");
-        assert!(stream.next_chunk().unwrap().is_none());
-        let result = task.wait().unwrap();
-        assert_eq!(result.return_code, 111);
-        assert!(result.output.is_empty());
-        session.shutdown().unwrap();
-    }
-
-    #[test]
-    fn journal_partial_capture_failure_is_not_reported_as_success() {
-        let mut session = fixture(
-            r#"{"kind":"response","message":{"version":1,"id":1,"type":"error","data":{"code":"output_limit","message":"too large"}}}"#,
-        );
-        let (task, mut stream) = session.execute_journaled("test".into()).unwrap();
-        assert_eq!(stream.next_chunk().unwrap().unwrap().output, "alpha");
-        assert!(
-            matches!(stream.next_chunk(),Err(StataError::WorkerRejected{code,..}) if code=="output_limit")
-        );
-        assert!(
-            matches!(task.wait(),Err(StataError::WorkerRejected{code,..}) if code=="output_limit")
-        );
-        session.shutdown().unwrap();
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     #[ignore = "requires licensed verified STATA_APP_PATH and STATA_TEST_WORKER_PATH"]
     fn journal_delivers_more_than_eight_mib_once() {
