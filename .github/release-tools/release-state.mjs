@@ -45,7 +45,12 @@ export function resolvePlan(versions, read = readRelease, sha = tagSha, readFeed
   if (corePending && (!desktop || !desktop.draft || sha(coreTag) !== sha(desktopTag))) {
     throw new Error('Core draft has no matching Desktop draft at the same release commit; merge only the coordinated release PR');
   }
-  const desktopPending = !!desktop?.draft;
+  // The first Desktop publication failed before packaging. Preserve the
+  // historical approved tag and empty private draft while proposing 0.2.1.
+  // Do not skip any other tag, a draft with assets, or a paired pending Core.
+  const superseded = desktopTag === 'desktop-v0.2.0' && desktop?.draft && !corePending &&
+    sha(desktopTag) === '5873addcbaed15d33ccb80e5a6009b6d8034aa68' && desktop.assets?.length === 0;
+  const desktopPending = !!desktop?.draft && !superseded;
   let repairIndex = false;
   if (desktop && !desktop.draft) {
     const feed = readFeed();

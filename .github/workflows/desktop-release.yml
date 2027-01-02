@@ -30,7 +30,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # GitHub exposes drafts only to identities with write access. Keep this
+  # permission on a tag-only, read-operation job; preview/build jobs remain read-only.
+  verify-draft:
+    if: >-
+      github.ref_type == 'tag' && startsWith(github.ref_name, 'desktop-v') &&
+      (github.event_name == 'push' || inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - name: Verify the existing approved draft and immutable tag
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -e --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | length == 1 and .[0].draft == true and .[0].prerelease == false' >/dev/null
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          test "$sha" = "$GITHUB_SHA"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   prepare:
+    needs: verify-draft
+    if: >-
+      always() && !cancelled() &&
+      (needs.verify-draft.result == 'success' || needs.verify-draft.result == 'skipped')
     runs-on: ubuntu-24.04
     outputs:
       release: ${{ steps.prepare.outputs.release }}
@@ -47,6 +76,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           CORE_TAG: ${{ inputs.core_tag }}
+          APPROVED_DRAFT_SHA: ${{ needs.verify-draft.outputs.sha }}
         run: python3 desktop/scripts/prepare-release.py
 
   macos:

@@ -28,9 +28,10 @@ def prepare(env, release_view, commit_sha, core_manifest):
     expected_tag = f"desktop-v{desktop_version}"
     if not re.fullmatch(r"desktop-v\d+\.\d+\.\d+", tag) or tag != expected_tag:
         raise ValueError(f"Expected {expected_tag}, got {tag}")
-    desktop = release_view(tag)
-    if not desktop["isDraft"] or desktop["isPrerelease"]:
-        raise ValueError("Desktop distribution requires an existing approved draft release")
+    # The tag-only write-authorized job checks the server-side draft. This
+    # read-only job independently validates its exact immutable SHA.
+    if not env.get("APPROVED_DRAFT_SHA") or env["APPROVED_DRAFT_SHA"] != env["GITHUB_SHA"]:
+        raise ValueError("Desktop distribution requires a verified approved draft SHA")
     if commit_sha(tag) != env["GITHUB_SHA"]:
         raise ValueError("Desktop tag does not match checkout SHA")
     root_core = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]

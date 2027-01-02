@@ -16,7 +16,8 @@ CORE_TAG = f"v{CORE}"
 class ReleaseGateTests(unittest.TestCase):
     def setup(self):
         return dict(GITHUB_REF=f"refs/tags/{DESKTOP_TAG}", GITHUB_EVENT_NAME="workflow_dispatch",
-                    RELEASE_TAG=DESKTOP_TAG, CORE_TAG=CORE_TAG, GITHUB_SHA="desktop-sha")
+                    RELEASE_TAG=DESKTOP_TAG, CORE_TAG=CORE_TAG, GITHUB_SHA="desktop-sha",
+                    APPROVED_DRAFT_SHA="desktop-sha")
 
     @staticmethod
     def release_view(tag):
@@ -39,6 +40,19 @@ class ReleaseGateTests(unittest.TestCase):
     def test_exact_published_core_selected(self):
         result=gate.prepare(self.setup(), self.release_view, self.sha, self.core_manifest)
         self.assertEqual(result, {"release":"true", "sign":"true", "core_sha":"core-sha", "core_version":CORE})
+
+    def test_missing_or_mismatched_draft_verification_rejected(self):
+        for approval in ("", "other-sha"):
+            env=self.setup(); env["APPROVED_DRAFT_SHA"]=approval
+            with self.assertRaisesRegex(ValueError, "verified approved draft SHA"):
+                gate.prepare(env,self.release_view,self.sha,self.core_manifest)
+
+    def test_read_only_prepare_never_queries_desktop_draft(self):
+        def release_view(tag):
+            if tag == DESKTOP_TAG:
+                raise AssertionError("read-only preparation must not query a draft")
+            return self.release_view(tag)
+        self.assertEqual(gate.prepare(self.setup(),release_view,self.sha,self.core_manifest)["release"],"true")
 
     def test_stale_core_or_mismatched_ref_rejected(self):
         env=self.setup(); env["CORE_TAG"]="v999.0.0"
