@@ -1,5 +1,12 @@
 use super::GraphFailure;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::capture;
+#[cfg(windows)]
+pub(super) use windows::verified_installation;
+
 #[cfg(any(unix, test))]
 use std::io;
 #[cfg(unix)]
@@ -10,17 +17,6 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
-
-#[cfg(windows)]
-pub(super) fn capture(
-    _limit: usize,
-    _produce: impl FnOnce(&str) -> Result<String, GraphFailure>,
-) -> Result<Vec<u8>, GraphFailure> {
-    Err(GraphFailure::new(
-        "graphics_unsupported",
-        "native graph capture is unverified on Windows",
-    ))
-}
 
 #[cfg(any(unix, test))]
 struct CaptureBytes {
@@ -57,6 +53,7 @@ impl CaptureBytes {
 #[cfg(unix)]
 pub(super) fn capture(
     limit: usize,
+    _extension: &'static str,
     produce: impl FnOnce(&str) -> Result<String, GraphFailure>,
 ) -> Result<Vec<u8>, GraphFailure> {
     let pipe_error = |error: io::Error| GraphFailure::new("graph_pipe_error", error.to_string());
@@ -173,32 +170,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn capture_drains_the_pipe_after_the_limit_and_preserves_producer_errors() {
-        let error = capture(8, |path| {
+        let error = capture(8, "bin", |path| {
             std::fs::write(path, [0; 256 * 1024]).unwrap();
             Ok(String::new())
         })
         .unwrap_err();
         assert_eq!(error.code, "graph_too_large");
 
-        let error =
-            capture(8, |_| Err(GraphFailure::new("producer_failed", "fixture"))).unwrap_err();
+        let error = capture(8, "bin", |_| {
+            Err(GraphFailure::new("producer_failed", "fixture"))
+        })
+        .unwrap_err();
         assert_eq!(error.code, "producer_failed");
 
         assert_eq!(
-            capture(8, |path| {
+            capture(8, "bin", |path| {
                 std::fs::write(path, [1, 2, 3]).unwrap();
                 Ok(String::new())
             })
             .unwrap_or_else(|error| panic!("{}", error.message)),
             [1, 2, 3]
         );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn unverified_windows_capture_does_not_run_the_producer() {
-        let error =
-            capture(8, |_| panic!("must not run an unverified native command")).unwrap_err();
-        assert_eq!(error.code, "graphics_unsupported");
     }
 }

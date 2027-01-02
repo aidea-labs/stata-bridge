@@ -19,7 +19,14 @@ use capture::capture;
 /// The worker also requires a separately verified native runtime.
 #[doc(hidden)]
 pub const fn native_graph_capture_available() -> bool {
-    cfg!(unix)
+    cfg!(any(unix, all(windows, target_arch = "x86_64")))
+}
+
+/// Verify the Windows runtime before advertising native graph capture.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn windows_graph_capture_verified(installation: &crate::discovery::StataInstallation) -> bool {
+    capture::verified_installation(installation)
 }
 
 /// Captures and diagnostics for exactly one numbered execution.
@@ -268,12 +275,13 @@ impl WorkerGraphics {
         use crate::protocol::{GraphicsOperation as Op, GraphicsOutput as Out};
         let current = if matches!(operation, Op::Serialize { .. } | Op::Render { .. }) {
             let name = class_values(runtime, "`._Gr_Global.current_graph_resync'")?;
-            Some(name).filter(|name| {
-                valid_name(name) && operation.handle().is_some_and(|h| h.name() != name)
-            })
+            Some(name).filter(|name| valid_name(name))
         } else {
             None
         };
+        let restore_current = current
+            .as_deref()
+            .filter(|name| operation.handle().is_some_and(|h| h.name() != *name));
         let hold = format!("__sb_returns_{}", std::process::id());
         run(
             runtime,
@@ -366,6 +374,15 @@ impl WorkerGraphics {
                 }
                 Op::Serialize { .. } => {
                     let snapshot = format!("__sb_save_{}", &self.session_id[..16]);
+                    #[cfg(windows)]
+                    let bytes = if current.is_none() {
+                        // Saving a named graph can make it current on Windows.
+                        // Dropping the saved copy restores the absence of a graph.
+                        with_graph_copy(runtime, name, &snapshot, write_live_graph)?
+                    } else {
+                        serialize_live_graph(runtime, name, &snapshot)?
+                    };
+                    #[cfg(unix)]
                     let bytes = serialize_live_graph(runtime, name, &snapshot)?;
                     if !bytes.starts_with(b"StataFileTM:00001:01000:LiveGPH:") {
                         return Err(GraphFailure::new(
@@ -376,21 +393,21 @@ impl WorkerGraphics {
                     Ok(Out::Bytes(bytes))
                 }
                 Op::Render { format, .. } => {
-                    run(
-                        runtime,
-                        &format!("quietly graph display {name}"),
-                        "graph_display_failed",
-                    )?;
                     let extension = format.extension();
-                    let bytes = capture(MAX_GRAPH_BYTES, |path| {
-                        run(
-                            runtime,
-                            &format!(
-                                "quietly graph export \"{path}\", as({extension}) name({name}) replace"
-                            ),
-                            "graph_render_failed",
-                        )
-                    })?;
+                    // Displaying the original graph when no graph is current
+                    // would make it current. On Windows display a private
+                    // in-memory copy in that case and drop it after export.
+                    #[cfg(windows)]
+                    let bytes = if current.is_none() {
+                        let copy = format!("__sb_render_{}", &self.session_id[..16]);
+                        with_graph_copy(runtime, name, &copy, |runtime, name| {
+                            render_native_graph(runtime, name, extension)
+                        })?
+                    } else {
+                        render_native_graph(runtime, name, extension)?
+                    };
+                    #[cfg(unix)]
+                    let bytes = render_native_graph(runtime, name, extension)?;
                     let valid = match format {
                         GraphFormat::Svg => {
                             bytes.starts_with(b"<?xml")
@@ -412,7 +429,7 @@ impl WorkerGraphics {
                 Op::List {} | Op::Recent {} => unreachable!(),
             }
         })();
-        let restored = current.map(|name| {
+        let restored = restore_current.map(|name| {
             run(
                 runtime,
                 &format!("quietly graph display {name}"),
@@ -502,6 +519,57 @@ fn class_values(runtime: &mut StataRuntime, fields: &str) -> Result<String, Grap
     result
 }
 
+#[cfg(windows)]
+fn with_graph_copy<T>(
+    runtime: &mut StataRuntime,
+    name: &str,
+    copy: &str,
+    operation: impl FnOnce(&mut StataRuntime, &str) -> Result<T, GraphFailure>,
+) -> Result<T, GraphFailure> {
+    run(
+        runtime,
+        &format!("quietly graph copy {name} {copy}"),
+        "graph_state_error",
+    )?;
+    let result = operation(runtime, copy);
+    run(
+        runtime,
+        &format!("quietly graph drop {copy}"),
+        "graph_state_error",
+    )?;
+    result
+}
+
+fn render_native_graph(
+    runtime: &mut StataRuntime,
+    name: &str,
+    extension: &'static str,
+) -> Result<Vec<u8>, GraphFailure> {
+    run(
+        runtime,
+        &format!("quietly graph display {name}"),
+        "graph_display_failed",
+    )?;
+    capture(MAX_GRAPH_BYTES, extension, |path| {
+        #[cfg(unix)]
+        let command =
+            format!("quietly graph export \"{path}\", as({extension}) name({name}) replace");
+        #[cfg(windows)]
+        let command = format!("quietly graph export \"{path}\", as({extension})");
+        run(runtime, &command, "graph_render_failed")
+    })
+}
+
+fn write_live_graph(runtime: &mut StataRuntime, name: &str) -> Result<Vec<u8>, GraphFailure> {
+    capture(MAX_GRAPH_BYTES, "gph", |path| {
+        #[cfg(unix)]
+        let command = format!("quietly graph save {name} \"{path}\", replace");
+        #[cfg(windows)]
+        let command = format!("quietly graph save {name} \"{path}\"");
+        run(runtime, &command, "graph_serialize_failed")
+    })
+}
+
 fn serialize_live_graph(
     runtime: &mut StataRuntime,
     name: &str,
@@ -521,13 +589,7 @@ fn serialize_live_graph(
             run(runtime, &command, code)?;
         }
 
-        let data = capture(MAX_GRAPH_BYTES, |path| {
-            run(
-                runtime,
-                &format!("quietly graph save {name} \"{path}\", replace"),
-                "graph_serialize_failed",
-            )
-        });
+        let data = write_live_graph(runtime, name);
         // A failed or oversized save can still have executed the native
         // command. Finish restoration before publishing any terminal result.
         let filename = run(
@@ -557,7 +619,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
 
 fn macro_bytes(runtime: &mut StataRuntime, expression: &str) -> Result<String, GraphFailure> {
     let handle = format!("__sb_pipe_{}", std::process::id());
-    let bytes = capture(MAX_METADATA_BYTES, |path| {
+    let bytes = capture(MAX_METADATA_BYTES, "bin", |path| {
         let result = run(
             runtime,
             &format!(

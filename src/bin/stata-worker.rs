@@ -9,6 +9,8 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use stata_bridge::discovery::{DiscoveryTrait, StataDiscovery, StataEdition, StataInstallation};
+#[cfg(windows)]
+use stata_bridge::graphics::windows_graph_capture_verified;
 use stata_bridge::graphics::{GraphFailure, WorkerGraphics, native_graph_capture_available};
 use stata_bridge::ipc::read_message;
 use stata_bridge::protocol::*;
@@ -331,7 +333,7 @@ fn ready(pid: u32, streaming: bool, stream_version: u32, graphics: bool) -> Work
         version: PROTOCOL_VERSION,
         streaming: Some(streaming),
         streaming_protocol_version: streaming.then_some(stream_version),
-        graphics_protocol_version: (streaming && graphics).then_some(GRAPHICS_PROTOCOL_VERSION),
+        graphics_protocol_version: graphics.then_some(GRAPHICS_PROTOCOL_VERSION),
         event: EventKind::Ready { pid },
     })
 }
@@ -343,7 +345,7 @@ mod capability_tests {
     #[test]
     fn ready_has_no_optional_protocols_when_the_runtime_is_unverified() {
         let WorkerMessage::Event(event) =
-            ready(42, false, JOURNAL_STREAMING_PROTOCOL_VERSION, true)
+            ready(42, false, JOURNAL_STREAMING_PROTOCOL_VERSION, false)
         else {
             panic!("expected Ready");
         };
@@ -351,6 +353,21 @@ mod capability_tests {
         assert_eq!(event.streaming_protocol_version, None);
         assert_eq!(event.graphics_protocol_version, None);
         assert!(matches!(event.event, EventKind::Ready { pid: 42 }));
+    }
+
+    #[test]
+    fn verified_graphics_can_be_advertised_without_native_streaming() {
+        let WorkerMessage::Event(event) =
+            ready(42, false, JOURNAL_STREAMING_PROTOCOL_VERSION, true)
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(event.streaming, Some(false));
+        assert_eq!(event.streaming_protocol_version, None);
+        assert_eq!(
+            event.graphics_protocol_version,
+            Some(GRAPHICS_PROTOCOL_VERSION)
+        );
     }
 
     #[test]
@@ -370,6 +387,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (input, mut output) = protocol_streams()?;
     set_nonblocking(&output)?;
     let installation = installation()?;
+    #[cfg(windows)]
+    let graphics_verified = windows_graph_capture_verified(&installation);
 
     // The main thread owns Stata from initialization through shutdown.
     // Configure its process environment before starting the control thread.
@@ -380,6 +399,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string());
 
     let streaming = runtime.supports_streaming();
+    #[cfg(not(windows))]
+    let graphics_verified = streaming;
     // A normal SDK worker only offers v1. The CLI opts in before startup;
     // each command must explicitly select the offered version as well.
     let journal = std::env::args_os()
@@ -390,11 +411,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         STREAMING_PROTOCOL_VERSION
     };
-    // The pipe paths and native commands were verified on the same installed
-    // runtime used by the streaming capability check.
+    // Unix graphics use the same verified runtime as streaming. Windows
+    // uses private files and its own verified Stata build.
     let mut session_id = [0; 16];
-    let graphics =
-        streaming && native_graph_capture_available() && getrandom::fill(&mut session_id).is_ok();
+    let graphics = graphics_verified
+        && native_graph_capture_available()
+        && getrandom::fill(&mut session_id).is_ok();
     let connection = Arc::new(Connection::default());
     connection.outbox.task(
         ready(std::process::id(), streaming, stream_version, graphics),
