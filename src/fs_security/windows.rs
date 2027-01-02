@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, GetBinaryTypeW, OPEN_ALWAYS, OPEN_EXISTING,
+    READ_CONTROL,
 };
 
 use crate::windows_security::{PrivateSecurity, verify_private, wide};
@@ -174,34 +175,29 @@ fn verify_database_file(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn executable_file(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-        && path.is_file()
-        && File::open(path).is_ok_and(|mut file| has_executable_image(&mut file))
-}
+    const SCS_32BIT_BINARY: u32 = 0;
+    const SCS_64BIT_BINARY: u32 = 6;
 
-fn has_executable_image(file: &mut (impl Read + Seek)) -> bool {
-    let mut dos = [0; 64];
-    if file.read_exact(&mut dos).is_err() || !dos.starts_with(b"MZ") {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        || !path.is_file()
+    {
         return false;
     }
-    // e_lfanew points to the PE signature followed by the COFF file header.
-    let offset = u32::from_le_bytes(dos[60..64].try_into().expect("four bytes"));
-    if offset < 64 || file.seek(SeekFrom::Start(u64::from(offset))).is_err() {
+    let Ok(path) = fs::canonicalize(path).and_then(|path| wide(path.as_os_str())) else {
         return false;
-    }
-    let mut header = [0; 24];
-    if file.read_exact(&mut header).is_err() || !header.starts_with(b"PE\0\0") {
-        return false;
-    }
-    let characteristics = u16::from_le_bytes([header[22], header[23]]);
-    // IMAGE_FILE_EXECUTABLE_IMAGE and IMAGE_FILE_DLL, respectively.
-    characteristics & 0x2002 == 0x0002
+    };
+    // Ask Windows to classify the image without launching it.
+    let mut kind = 0;
+    let recognized = unsafe { GetBinaryTypeW(path.as_ptr(), &mut kind) };
+    recognized != 0 && matches!(kind, SCS_32BIT_BINARY | SCS_64BIT_BINARY)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Seek};
 
     #[test]
     fn executable_check_accepts_an_exe_and_rejects_non_executables() {
@@ -211,6 +207,24 @@ mod tests {
         fs::write(&invalid, b"MZ but not a PE image").unwrap();
         assert!(!executable_file(&invalid));
         assert!(!executable_file(root.path()));
+    }
+
+    #[test]
+    fn executable_check_rejects_a_truncated_image() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("incomplete.EXE");
+        let mut source = File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut dos_header = [0; 64];
+        source.read_exact(&mut dos_header).unwrap();
+        let pe_offset = u32::from_le_bytes(dos_header[60..64].try_into().unwrap());
+        source.rewind().unwrap();
+
+        let mut incomplete = File::create(&path).unwrap();
+        // Keep the signature and COFF header, omitting the rest of the image.
+        io::copy(&mut source.take(u64::from(pe_offset) + 24), &mut incomplete).unwrap();
+        drop(incomplete);
+
+        assert!(!executable_file(&path));
     }
 
     #[test]
