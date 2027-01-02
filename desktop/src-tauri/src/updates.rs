@@ -119,7 +119,15 @@ fn can_replace_desktop(app: &tauri::AppHandle) -> bool {
         use tauri::Manager;
         app.env().appimage.is_some()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let _ = app;
+        matches!(
+            tauri::utils::platform::bundle_type(),
+            Some(tauri::utils::config::BundleType::Nsis)
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = app;
         false

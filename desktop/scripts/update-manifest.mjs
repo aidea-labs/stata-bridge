@@ -24,13 +24,21 @@ for (const input of inputs) {
   const split = input.indexOf("=");
   const target = input.slice(0, split);
   const path = input.slice(split + 1);
-  if (!/^(darwin|linux)-(aarch64|x86_64)$/.test(target) || platforms[target])
+  if (
+    !/^(darwin|linux|windows)-(aarch64|x86_64)$/.test(target) ||
+    platforms[target]
+  )
     throw new Error("Invalid or duplicate platform");
-  const suffix = target.startsWith("darwin") ? "app.tar.gz" : "AppImage";
-  if (!path.endsWith("." + suffix)) throw new Error("Unexpected Tauri archive");
+  const windows = target.startsWith("windows-");
+  const suffix = windows
+    ? "-setup.exe"
+    : target.startsWith("darwin")
+      ? ".app.tar.gz"
+      : ".AppImage";
+  if (!path.endsWith(suffix)) throw new Error("Unexpected Tauri archive");
   const signature = readFileSync(path + ".sig", "utf8").trim();
   if (!signature) throw new Error("Missing update signature");
-  const name = `stata-bridge-desktop-${version}-${target}.${suffix}`;
+  const name = `stata-bridge-desktop-${version}-${target}${suffix}`;
   copyFileSync(path, join(output, name));
   platforms[target] = {
     signature,

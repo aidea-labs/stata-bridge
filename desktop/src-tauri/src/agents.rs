@@ -83,7 +83,10 @@ fn server_name(has: impl Fn(&str) -> bool) -> Result<&'static str> {
 
 fn check_command(command: Option<&str>) -> Result<&str> {
     let command = command.ok_or(CONFLICT)?;
-    match Path::new(command).file_name().and_then(|p| p.to_str()) {
+    let name = Path::new(command).file_name().and_then(|p| p.to_str());
+    #[cfg(windows)]
+    let name = name.map(|n| n.strip_suffix(".exe").unwrap_or(n));
+    match name {
         Some("stata-cli" | "stata-mcp" | "uvx") => Ok(command),
         _ => Err(CONFLICT),
     }

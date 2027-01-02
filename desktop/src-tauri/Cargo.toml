@@ -30,6 +30,7 @@ similar = "2.7"
 shlex = "2"
 
 [dev-dependencies]
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 tauri = { version = "2", features = ["test"] }
 
 [profile.release]
@@ -38,3 +39,7 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[target.'cfg(windows)'.dependencies]
+junction = { version = "2.1", default-features = false }
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }

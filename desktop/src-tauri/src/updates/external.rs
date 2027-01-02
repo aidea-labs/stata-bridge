@@ -29,6 +29,10 @@ enum Method {
     Unknown,
 }
 
+fn program(name: &str) -> String {
+    format!("{name}{}", env::consts::EXE_SUFFIX)
+}
+
 struct Locations {
     cargo: PathBuf,
     cargo_root: PathBuf,
@@ -46,13 +50,18 @@ impl Locations {
         let cargo_root = env::var_os("CARGO_INSTALL_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| cargo.clone());
+        #[cfg(windows)]
+        let config = app.path().local_data_dir().map_err(|_| "scanError")?;
+        #[cfg(unix)]
         let config = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
         let mut search = vec![
             home.join(".local/bin"),
             home.join(".cargo/bin"),
+            #[cfg(unix)]
             "/opt/homebrew/bin".into(),
+            #[cfg(unix)]
             "/usr/local/bin".into(),
         ];
         search.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
@@ -67,7 +76,7 @@ impl Locations {
                 .join("core"),
         ];
         Ok(Self {
-            cargo: cargo.join("bin/cargo"),
+            cargo: cargo.join(program("bin/cargo")),
             cargo_root,
             receipt: config.join("stata-bridge/stata-bridge-receipt.json"),
             search,
@@ -77,16 +86,17 @@ impl Locations {
 
     // Read the install receipts without running anything found on PATH.
     fn cargo_install(&self) -> Option<ExternalInstall> {
-        let path = self.cargo_root.join("bin/stata-cli");
+        let path = self.cargo_root.join(program("bin/stata-cli"));
         let doc = fs::read_to_string(self.cargo_root.join(".crates.toml"))
             .ok()?
             .parse::<DocumentMut>()
             .ok()?;
         let (key, _) = doc.get("v1")?.as_table()?.iter().find(|(key, bins)| {
             key.starts_with("stata-bridge ")
-                && bins
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|b| b.as_str() == Some("stata-cli")))
+                && bins.as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|b| matches!(b.as_str(), Some("stata-cli" | "stata-cli.exe")))
+                })
         })?;
         let (version, origin) = key.strip_prefix("stata-bridge ")?.split_once(" (")?;
         let version = Version::parse(version).ok()?;
@@ -129,15 +139,15 @@ impl Locations {
             || !doc["binaries"]
                 .as_array()?
                 .iter()
-                .any(|name| name == "stata-cli")
+                .any(|name| name == "stata-cli" || name == "stata-cli.exe")
         {
             return None;
         }
         let prefix = PathBuf::from(doc["install_prefix"].as_str()?);
         let version = Version::parse(doc["version"].as_str()?).ok()?;
         for dir in [prefix.clone(), prefix.join("bin")] {
-            let path = dir.join("stata-cli");
-            let updater = dir.join("stata-bridge-update");
+            let path = dir.join(program("stata-cli"));
+            let updater = dir.join(program("stata-bridge-update"));
             if is_executable(&path) && is_executable(&updater) && !updater.is_symlink() {
                 return Some(ExternalInstall {
                     path,
@@ -166,7 +176,7 @@ impl Locations {
                 std::iter::once(self.cargo_root.join("bin"))
                     .chain(self.search.iter().cloned())
                     .map(|dir| ExternalInstall {
-                        path: dir.join("stata-cli"),
+                        path: dir.join(program("stata-cli")),
                         version: None,
                         source: None,
                         method: Method::Unknown,
@@ -195,7 +205,9 @@ impl Locations {
             .find(|item| item == selected)
             .ok_or("releaseChanged")?;
         let mut command = match install.method {
-            Method::Dist => Command::new(install.path.with_file_name("stata-bridge-update")),
+            Method::Dist => {
+                Command::new(install.path.with_file_name(program("stata-bridge-update")))
+            }
             Method::Cargo | Method::Local => {
                 let mut cmd = Command::new(&self.cargo);
                 cmd.args(["install", "--locked", "--root"])
@@ -209,6 +221,8 @@ impl Locations {
             }
             Method::Unknown => return Err("unsupported"),
         };
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
         let status = command
             .current_dir(install.path.parent().ok_or("installError")?)
             .stdin(Stdio::null())
@@ -252,7 +266,38 @@ pub async fn update_external(
     .map_err(|_| "installError")?
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[test]
+fn finds_windows_cli_and_excludes_the_bundled_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bin = root.join("bin");
+    let managed = root.join("core");
+    for dir in [&bin, &managed] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("stata-cli.exe"), b"test").unwrap();
+    }
+    fs::write(bin.join("cargo.exe"), b"test").unwrap();
+    fs::write(
+        root.join(".crates.toml"),
+        r#"[v1]
+"stata-bridge 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)" = ["stata-cli.exe"]"#,
+    )
+    .unwrap();
+    let list = Locations {
+        cargo: bin.join("cargo.exe"),
+        cargo_root: root.into(),
+        receipt: root.join("missing"),
+        search: vec![bin.clone(), managed.clone()],
+        excluded: vec![managed],
+    }
+    .scan();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].path, bin.join("stata-cli.exe"));
+    assert_eq!(list[0].method, Method::Cargo);
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};

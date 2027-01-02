@@ -1,4 +1,5 @@
 use super::{RELEASES, UpdateCheck, fetch};
+#[cfg(unix)]
 use flate2::read::GzDecoder;
 use semver::Version;
 use serde_json::Value;
@@ -6,14 +7,23 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Error, ErrorKind},
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 use tauri::{AppHandle, Manager};
 use tempfile::TempDir;
 
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+#[cfg(windows)]
+const PROGRAMS: [&str; 3] = ["stata-cli.exe", "stata-mcp.exe", "stata-worker.exe"];
+#[cfg(unix)]
 const PROGRAMS: [&str; 3] = ["stata-cli", "stata-mcp", "stata-worker"];
+#[cfg(windows)]
+const TARGET: &str = "x86_64-pc-windows-msvc";
+#[cfg(unix)]
 const TARGET: &str = env!("CORE_TARGET");
+const ARCHIVE: &str = if cfg!(windows) { "zip" } else { "tar.gz" };
 const MAX_PROGRAM: u64 = 128 * 1024 * 1024;
 
 pub(super) fn root(app: &AppHandle) -> Result<PathBuf, &'static str> {
@@ -33,7 +43,7 @@ fn read_version(dir: &Path) -> io::Result<Version> {
 fn validate(dir: &Path) -> io::Result<()> {
     for name in PROGRAMS {
         let meta = dir.join(name).symlink_metadata()?;
-        if !meta.is_file() || meta.len() == 0 || meta.permissions().mode() & 0o111 == 0 {
+        if !meta.is_file() || meta.len() == 0 || !crate::settings::is_executable(&dir.join(name)) {
             return Err(ErrorKind::InvalidData.into());
         }
     }
@@ -46,24 +56,79 @@ fn current(root: &Path) -> io::Result<Version> {
     read_version(&active)
 }
 
+#[cfg(windows)]
+fn recover(root: &Path) -> io::Result<()> {
+    let previous = root.join(".previous");
+    if previous.try_exists()? && !root.join("current").try_exists()? {
+        if !junction::exists(&previous)? {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        fs::rename(previous, root.join("current"))?;
+    }
+    Ok(())
+}
+
+// NTFS directory junctions work without Developer Mode. Keep the previous link
+// recoverable if a Windows rename fails or the process stops between renames.
+#[cfg(windows)]
+fn switch(root: &Path, next: &Path) -> io::Result<()> {
+    let current = root.join("current");
+    let previous = root.join(".previous");
+    if !current.try_exists()? {
+        return fs::rename(next, current);
+    }
+    if !junction::exists(&current)? {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    if previous.try_exists()? {
+        if !junction::exists(&previous)? {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        // Remove only the directory junction, leaving the prior release intact.
+        fs::remove_dir(&previous)?;
+    }
+    fs::rename(&current, &previous)?;
+    if let Err(err) = fs::rename(next, &current) {
+        fs::rename(previous, current)?;
+        return Err(err);
+    }
+    Ok(())
+}
+
 // Activate the three executables together. Never change a running process's files.
 fn activate(root: &Path, stage: TempDir, version: &Version) -> io::Result<()> {
     validate(stage.path())?;
     fs::write(stage.path().join("version"), version.to_string())?;
     let lock = fs::File::create(root.join(".lock"))?;
     lock.try_lock().map_err(Error::from)?;
+    #[cfg(windows)]
+    recover(root)?;
     if current(root).is_ok_and(|old| !version.cmp_precedence(&old).is_gt()) {
         return Err(ErrorKind::AlreadyExists.into());
     }
     let link = tempfile::tempdir_in(root)?;
     let next = link.path().join("next");
-    symlink(stage.path().file_name().unwrap(), &next)?;
-    fs::rename(next, root.join("current"))?;
+    #[cfg(unix)]
+    {
+        symlink(stage.path().file_name().unwrap(), &next)?;
+        fs::rename(next, root.join("current"))?;
+    }
+    #[cfg(windows)]
+    {
+        junction::create(stage.path(), &next)?;
+        switch(root, &next)?;
+    }
     let _ = stage.keep();
     Ok(())
 }
 
 fn prepare(root: &Path, bundle: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if root.join(".previous").try_exists()? && !root.join("current").try_exists()? {
+        let lock = fs::File::create(root.join(".lock"))?;
+        lock.try_lock().map_err(Error::from)?;
+        recover(root)?;
+    }
     let bundled = read_version(bundle)?;
     if current(root).is_ok_and(|v| !v.cmp_precedence(&bundled).is_lt()) {
         return Ok(());
@@ -75,6 +140,7 @@ fn prepare(root: &Path, bundle: &Path) -> io::Result<()> {
     for name in PROGRAMS {
         let dest = stage.path().join(name);
         fs::copy(bundle.join(name), &dest)?;
+        #[cfg(unix)]
         fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
     }
     activate(root, stage, &bundled)
@@ -119,7 +185,7 @@ fn package(manifest: &Value, current: &Version) -> Result<Package, UpdateCheck> 
     if !version.cmp_precedence(current).is_gt() {
         return Err(UpdateCheck::UpToDate);
     }
-    let name = format!("stata-bridge-{TARGET}.tar.gz");
+    let name = format!("stata-bridge-{TARGET}.{ARCHIVE}");
     let artifact = &manifest["artifacts"][&name];
     if !release["artifacts"]
         .as_array()
@@ -168,6 +234,42 @@ fn unpack(root: &Path, package: &Package, bytes: &[u8]) -> io::Result<()> {
     let stage = tempfile::Builder::new()
         .prefix("release-")
         .tempdir_in(root)?;
+    #[cfg(windows)]
+    unpack_zip(stage.path(), bytes, &PROGRAMS)?;
+    #[cfg(unix)]
+    unpack_tar(stage.path(), bytes)?;
+    activate(root, stage, &package.version)
+}
+
+#[cfg(any(windows, test))]
+fn unpack_zip(stage: &Path, bytes: &[u8], programs: &[&str]) -> io::Result<()> {
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(path) = entry.enclosed_name() else {
+            return Err(ErrorKind::InvalidData.into());
+        };
+        let Some(name) = programs
+            .iter()
+            .find(|name| path.file_name() == Some(name.as_ref()))
+        else {
+            continue;
+        };
+        if !entry.is_file() || entry.is_symlink() || entry.size() > MAX_PROGRAM {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut file = fs::File::create_new(stage.join(name))?;
+        let expected = entry.size();
+        let mut limited = io::Read::take(&mut entry, MAX_PROGRAM + 1);
+        if io::copy(&mut limited, &mut file)? != expected {
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unpack_tar(stage: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut archive = tar::Archive::new(GzDecoder::new(bytes));
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -182,24 +284,24 @@ fn unpack(root: &Path, package: &Package, bytes: &[u8]) -> io::Result<()> {
         if !entry.header().entry_type().is_file() || entry.size() > MAX_PROGRAM {
             return Err(ErrorKind::InvalidData.into());
         }
-        let dest = stage.path().join(name);
+        let dest = stage.join(name);
         let mut file = fs::File::create_new(dest)?;
         io::copy(&mut entry, &mut file)?;
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
-    activate(root, stage, &package.version)
+    Ok(())
 }
 
 // Keep "current" in the configured path so upgrades also apply to the next Agent session.
 fn mcp_path(root: &Path) -> io::Result<PathBuf> {
     current(root)?;
-    Ok(root.join("current/stata-mcp"))
+    Ok(root.join("current").join(PROGRAMS[1]))
 }
 
 pub(crate) fn cli_path(app: &AppHandle) -> Result<PathBuf, &'static str> {
     let root = root(app)?;
     current(&root).map_err(|_| "coreMissing")?;
-    Ok(root.join("current/stata-cli"))
+    Ok(root.join("current").join(PROGRAMS[0]))
 }
 
 #[tauri::command]
@@ -251,6 +353,59 @@ mod tests {
         }
         fs::write(dir.join("version"), "0.1.0").unwrap();
     }
+    fn zip_bytes(names: &[&str]) -> Vec<u8> {
+        use io::Write;
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (i, name) in names.iter().enumerate() {
+            zip.start_file(
+                format!("pkg/{i}/{name}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"new").unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn windows_zip_unpacks_only_the_three_expected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["stata-cli.exe", "stata-mcp.exe", "stata-worker.exe"];
+        let bytes = zip_bytes(&[names[0], names[1], names[2], "README.md"]);
+        unpack_zip(dir.path(), &bytes, &names).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        for name in names {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"new");
+        }
+        assert!(unpack_zip(dir.path(), &bytes, &names).is_err());
+    }
+
+    #[cfg(windows)]
+    fn archive(names: &[&str]) -> Vec<u8> {
+        zip_bytes(names)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovers_a_junction_interrupted_during_upgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Core 文件");
+        let src = tmp.path().join("bundle");
+        bundle(&src);
+        prepare(&root, &src).unwrap();
+        fs::rename(root.join("current"), root.join(".previous")).unwrap();
+        prepare(&root, &src).unwrap();
+        assert_eq!(current(&root).unwrap(), Version::new(0, 1, 0));
+        for version in ["0.2.0", "0.3.0"] {
+            fs::write(src.join("version"), version).unwrap();
+            prepare(&root, &src).unwrap();
+            assert_eq!(current(&root).unwrap().to_string(), version);
+        }
+        assert!(switch(&root, &root.join("missing")).is_err());
+        assert_eq!(current(&root).unwrap(), Version::new(0, 3, 0));
+    }
+
+    #[cfg(unix)]
     fn archive(names: &[&str]) -> Vec<u8> {
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -286,7 +441,7 @@ mod tests {
         assert!(unpack(&root, &pkg, b"corrupt").is_err());
         for bad in [
             archive(&PROGRAMS[..2]),
-            archive(&["stata-cli", "stata-cli", "stata-worker", "stata-mcp"]),
+            archive(&[PROGRAMS[0], PROGRAMS[0], PROGRAMS[2], PROGRAMS[1]]),
         ] {
             pkg.digest = checksum(&bad);
             assert!(unpack(&root, &pkg, &bad).is_err());
@@ -310,7 +465,7 @@ mod tests {
 
     #[test]
     fn only_accept_compatible_release_with_checksum() {
-        let name = format!("stata-bridge-{TARGET}.tar.gz");
+        let name = format!("stata-bridge-{TARGET}.{ARCHIVE}");
         let mut doc = json!({"announcement_tag":"v1.2.0","announcement_is_prerelease":false,
             "releases":[{"app_name":"stata-bridge","app_version":"1.2.0","artifacts":[name]}],
             "artifacts":{(name.clone()):{"kind":"executable-zip","target_triples":[TARGET],

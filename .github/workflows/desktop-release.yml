@@ -2,6 +2,11 @@ name: Desktop release
 
 on:
   workflow_dispatch:
+    inputs:
+      windows:
+        description: Also test both Windows installers without publishing
+        type: boolean
+        default: false
   push:
     branches: [feat/desktop]
     tags: ['desktop-v*', 'desktop-sign-test-*']
@@ -178,9 +183,147 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows:
+    name: Windows / ${{ matrix.arch }}
+    # Branch previews must not opt release tags into Windows distribution.
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/feat/desktop') ||
+      inputs.windows ||
+      (vars.DESKTOP_WINDOWS_ENABLED == 'true' && !startsWith(github.ref, 'refs/tags/desktop-sign-test-'))
+    runs-on: ${{ matrix.runner }}
+    environment: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') && 'desktop-signing' || 'desktop-preview' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: windows-2025 }
+          - { arch: aarch64, runner: windows-11-arm }
+    defaults:
+      run:
+        working-directory: desktop
+        shell: pwsh
+    env:
+      RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') }}
+      TARGET: ${{ matrix.arch }}-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '12.21.0'
+          package_json_file: desktop/package.json
+      - name: Build Desktop with x64 Core for Stata's Windows DLLs
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($env:RELEASE -eq 'true' -and $env:GITHUB_REF_NAME -ne "desktop-v$version") { throw "Unexpected version" }
+          rustup target add $env:TARGET
+          if ($env:TARGET -ne 'x86_64-pc-windows-msvc') { rustup target add x86_64-pc-windows-msvc }
+          pnpm install --frozen-lockfile
+          pnpm tauri build --ci --target $env:TARGET --no-bundle
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --target $env:TARGET
+
+      - name: Build preview installer without release credentials
+        if: env.RELEASE != 'true'
+        run: pnpm tauri bundle --ci --target $env:TARGET --bundles nsis
+
+      # Tauri's updater signature is separate from Windows Authenticode.
+      - name: Build NSIS installer and sign the Desktop update
+        if: env.RELEASE == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw "Missing Tauri updater credentials" }
+          pnpm tauri bundle --ci --target $env:TARGET --bundles nsis --config src-tauri/tauri.updater.conf.json
+
+      - name: Install and verify the Desktop and bundled Core
+        timeout-minutes: 6
+        run: |
+          $setup = @(Get-ChildItem "src-tauri/target/$env:TARGET/release/bundle/nsis/*-setup.exe")
+          if ($setup.Count -ne 1) { throw "Expected one installer" }
+          $dir = Join-Path $env:RUNNER_TEMP 'Stata Bridge Desktop'
+          if (Test-Path $dir) { throw "Expected an empty runner installation path" }
+          $install = Start-Process -FilePath $setup[0].FullName -ArgumentList "/S /D=$dir" -PassThru
+          if (!$install.WaitForExit(180000)) { throw "Installer timed out" }
+          if ($install.ExitCode -ne 0) { throw "NSIS failed with exit code $($install.ExitCode)" }
+          Write-Host "NSIS installation succeeded in $dir"
+          function Assert-Machine($path, $expected) {
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $offset = [BitConverter]::ToInt32($bytes, 60)
+            if ([BitConverter]::ToUInt16($bytes, $offset + 4) -ne $expected) { throw "Unexpected architecture for $path" }
+            Write-Host ("Verified {0} (machine 0x{1:X4})" -f $path, $expected)
+          }
+          $machine = if ($env:TARGET.StartsWith('aarch64')) { 0xaa64 } else { 0x8664 }
+          Assert-Machine "$dir/stata-bridge-desktop.exe" $machine
+          foreach ($program in 'stata-cli', 'stata-mcp', 'stata-worker') {
+            Assert-Machine "$dir/core/$program.exe" 0x8664
+          }
+          $version = (Get-Content "$dir/core/version" -Raw).Trim()
+          $reported = & "$dir/core/stata-cli.exe" --version
+          if ($LASTEXITCODE -ne 0 -or !$version -or "$reported" -notlike "*$version*") { throw "Core version mismatch" }
+          Write-Host "Installed CLI reports $reported"
+          New-Item -ItemType Directory out | Out-Null
+          $dest = "out/windows-${{ matrix.arch }}-setup.exe"
+          Copy-Item $setup[0].FullName $dest
+          if ($env:RELEASE -eq 'true') {
+            Copy-Item "$($setup[0].FullName).sig" "$dest.sig"
+          }
+
+      - name: Smoke test the installed Desktop window and managed Core
+        if: env.RELEASE != 'true'
+        timeout-minutes: 3
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Stata Bridge Desktop'
+          $id = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).identifier
+          $current = Join-Path $env:LOCALAPPDATA "$id/core/x86_64-pc-windows-msvc/current"
+          if (Test-Path $current) { throw "Expected a fresh runner profile" }
+          $env:STATA_BRIDGE_CONFIG_PATH = Join-Path $env:RUNNER_TEMP 'smoke/config.toml'
+          $env:STATA_BRIDGE_DATA_PATH = Join-Path $env:RUNNER_TEMP 'smoke/data'
+          $app = Start-Process -FilePath "$dir/stata-bridge-desktop.exe" -WorkingDirectory $dir -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(60)
+            do {
+              Start-Sleep -Seconds 2
+              $app.Refresh()
+              if ($app.HasExited) { throw "Desktop exited early with code $($app.ExitCode)" }
+              $webview = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id) AND Name = 'msedgewebview2.exe'"
+              $ready = $app.MainWindowHandle -ne 0 -and $app.Responding -and $webview -and (Test-Path "$current/version")
+            } until ($ready -or (Get-Date) -gt $deadline)
+            if (!$ready) { throw "Desktop window, WebView2 or managed Core did not become ready" }
+            foreach ($program in 'stata-cli.exe','stata-mcp.exe','stata-worker.exe','version') {
+              if ((Get-FileHash "$dir/core/$program").Hash -ne (Get-FileHash "$current/$program").Hash) {
+                throw "Managed Core mismatch for $program"
+              }
+            }
+            Write-Host "Responsive Desktop window, WebView2 and all managed Core files verified"
+          } finally {
+            if (!$app.HasExited) {
+              $null = $app.CloseMainWindow()
+              if (!$app.WaitForExit(10000)) { $app.Kill() }
+            }
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-windows-${{ matrix.arch }}
+          path: desktop/out/
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
-    needs: macos
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v')
+    needs: [macos, windows]
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') &&
+      needs.macos.result == 'success' &&
+      (needs.windows.result == 'success' || (vars.DESKTOP_WINDOWS_ENABLED != 'true' && needs.windows.result == 'skipped'))
+    env:
+      WINDOWS: ${{ needs.windows.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -190,27 +333,41 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: desktop-macos-*
+          pattern: desktop-*
           path: desktop/out/
           merge-multiple: true
       - name: Assemble the update manifest
         working-directory: desktop
         run: |
-          node scripts/update-manifest.mjs darwin-aarch64=out/aarch64.app.tar.gz darwin-x86_64=out/x86_64.app.tar.gz
+          archives=(darwin-aarch64=out/aarch64.app.tar.gz darwin-x86_64=out/x86_64.app.tar.gz)
+          if [[ "$WINDOWS" == true ]]; then
+            for arch in aarch64 x86_64; do
+              archives+=("windows-$arch=out/windows-$arch-setup.exe")
+            done
+          fi
+          node scripts/update-manifest.mjs "${archives[@]}"
       - name: Publish Desktop without changing the Core latest release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=${GITHUB_REF_NAME#desktop-v}
           assets="desktop/src-tauri/target/desktop-update/$version"
+          files=(desktop/out/*.dmg "$assets"/*.app.tar.gz "$assets/latest.json")
+          notes="macOS: choose aarch64 for Apple silicon or x86_64 for Intel. Open the DMG and drag Stata Bridge Desktop into Applications."
+          if [[ "$WINDOWS" == true ]]; then
+            notes+=$'\n\nWindows: choose x86_64 for Intel/AMD or aarch64 for Windows 11 on ARM. The setup wizard is not Authenticode signed. Windows may show an unknown publisher warning.'
+            files+=("$assets"/*-setup.exe)
+          fi
           for arch in aarch64 x86_64; do
+            if [[ "$WINDOWS" == true ]]; then
+              test -s "$assets/stata-bridge-desktop-$version-windows-$arch-setup.exe"
+            fi
             test -s "desktop/out/Stata-Bridge-Desktop_${version}_${arch}.dmg"
             test -s "$assets/stata-bridge-desktop-$version-darwin-$arch.app.tar.gz"
           done
           gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
             --title "Stata Bridge Desktop $version" \
-            --notes "macOS: choose aarch64 for Apple silicon or x86_64 for Intel. Open the DMG and drag Stata Bridge Desktop into Applications." \
-            desktop/out/*.dmg "$assets"/*.app.tar.gz "$assets/latest.json"
+            --notes "$notes" "${files[@]}"
           # Existing Desktop clients poll this stable URL. Only the small index moves.
           if gh release view desktop-latest >/dev/null 2>&1; then
             gh release upload desktop-latest "$assets/latest.json" --clobber

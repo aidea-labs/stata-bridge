@@ -33,7 +33,27 @@ pub fn open(home: &Path, argv: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn open_windows(
+    home: &Path,
+    program: &Path,
+    args: &[&str],
+    stata: Option<&Path>,
+) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
+    let mut cmd = Command::new(program);
+    if let Some(path) = stata {
+        cmd.env("STATA_APP_PATH", path);
+    }
+    cmd.current_dir(home)
+        .args(args)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn open(home: &Path, argv: &[&str]) -> io::Result<()> {
     let mut child = Command::new("x-terminal-emulator")
         .current_dir(home)

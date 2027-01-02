@@ -38,6 +38,12 @@ pub(super) fn add_command(agent: Agent, command: &str) -> Result<Option<String>>
     let Some(name) = tool(agent) else {
         return Ok(None);
     };
+    #[cfg(windows)]
+    {
+        let path = format!("'{}'", command.replace('\'', "''"));
+        Ok(Some(format!("{name} {}", args(agent, &path).join(" "))))
+    }
+    #[cfg(unix)]
     shlex::try_join(std::iter::once(name).chain(args(agent, command)))
         .map(Some)
         .map_err(|_| CONFLICT)
@@ -49,25 +55,74 @@ fn locate(agent: Agent, home: &Path) -> Result<PathBuf> {
     let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|dir| dir.is_absolute())
         .collect();
-    dirs.extend([
-        home.join(".local/bin"),
-        "/opt/homebrew/bin".into(),
-        "/usr/local/bin".into(),
-        home.join(".npm-global/bin"),
-        home.join(".volta/bin"),
-    ]);
-    if let Ok(versions) = home.join(".nvm/versions/node").read_dir() {
-        let mut bins: Vec<_> = versions.flatten().map(|d| d.path().join("bin")).collect();
-        bins.sort();
-        dirs.extend(bins.into_iter().rev());
+    #[cfg(windows)]
+    {
+        dirs.push(home.join(".local/bin"));
+        if let Some(appdata) = env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        for dir in dirs.iter().filter(|d| d.is_absolute()) {
+            let exe = dir.join(name).with_extension("exe");
+            if is_executable(&exe) {
+                return Ok(exe);
+            }
+            // Resolve npm's JS entry directly, keeping free-form arguments out of cmd.exe.
+            let entry = dir.join("node_modules").join(match agent {
+                Agent::Codex => "@openai/codex/bin/codex.js",
+                Agent::Claude => "@anthropic-ai/claude-code/cli.js",
+                Agent::Deepseek | Agent::Cursor | Agent::Workbuddy => return Err(CONFLICT),
+            });
+            if dir.join(name).with_extension("cmd").is_file() && entry.is_file() {
+                return Ok(entry);
+            }
+        }
+        Err(MISSING)
     }
-    dirs.into_iter()
-        .map(|dir| dir.join(name))
-        .find(|path| is_executable(path))
-        .ok_or(MISSING)
+    #[cfg(unix)]
+    {
+        dirs.extend([
+            home.join(".local/bin"),
+            "/opt/homebrew/bin".into(),
+            "/usr/local/bin".into(),
+            home.join(".npm-global/bin"),
+            home.join(".volta/bin"),
+        ]);
+        if let Ok(versions) = home.join(".nvm/versions/node").read_dir() {
+            let mut bins: Vec<_> = versions.flatten().map(|d| d.path().join("bin")).collect();
+            bins.sort();
+            dirs.extend(bins.into_iter().rev());
+        }
+        dirs.into_iter()
+            .map(|dir| dir.join(name))
+            .find(|path| is_executable(path))
+            .ok_or(MISSING)
+    }
+}
+
+#[cfg(windows)]
+fn windows_launcher(exe: &Path) -> Result<(PathBuf, Vec<&str>)> {
+    if exe.extension().is_some_and(|ext| ext == "js") {
+        let node = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("node.exe"))
+            .find(|p| p.is_file())
+            .ok_or(MISSING)?;
+        Ok((node, vec![exe.to_str().ok_or(MISSING)?]))
+    } else {
+        Ok((exe.into(), vec![]))
+    }
 }
 
 fn client(exe: &Path, home: &Path) -> Result<Command> {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let (program, args) = windows_launcher(exe)?;
+        let mut cmd = Command::new(program);
+        cmd.args(args).creation_flags(0x08000000); // CREATE_NO_WINDOW
+        cmd
+    };
+    #[cfg(unix)]
     let mut cmd = Command::new(exe);
     let path = env::var_os("PATH").unwrap_or_default();
     let dirs = exe
@@ -215,8 +270,15 @@ pub async fn open_agent_help(app: AppHandle, agent: Agent, prompt: String) -> Re
     let home = app.path().home_dir().map_err(|_| MISSING)?;
     let exe = locate(agent, &home)?;
     tauri::async_runtime::spawn_blocking(move || {
-        crate::terminal::open(&home, &[exe.to_str().ok_or(MISSING)?, &prompt])
-            .map_err(|_| "agentTerminal")
+        #[cfg(windows)]
+        let opened = {
+            let (program, mut args) = windows_launcher(&exe)?;
+            args.push(&prompt);
+            crate::terminal::open_windows(&home, &program, &args, None)
+        };
+        #[cfg(unix)]
+        let opened = crate::terminal::open(&home, &[exe.to_str().ok_or(MISSING)?, &prompt]);
+        opened.map_err(|_| "agentTerminal")
     })
     .await
     .map_err(|_| FAILED)?
@@ -245,6 +307,17 @@ mod tests {
         assert!(add_command(Agent::Deepseek, MCP).unwrap().is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn preview_quotes_windows_paths_for_powershell() {
+        let path = r"C:\Users\O'Brian\我的 应用\stata-mcp.exe";
+        assert_eq!(
+            add_command(Agent::Codex, path).unwrap().unwrap(),
+            r"codex mcp add stata-mcp -- 'C:\Users\O''Brian\我的 应用\stata-mcp.exe'"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn logs_both_streams_and_failure_without_secrets() {
         let mut cmd = Command::new("/bin/sh");

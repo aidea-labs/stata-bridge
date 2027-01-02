@@ -1,6 +1,7 @@
 use crate::{settings, terminal, updates::core};
 use serde::Deserialize;
 use stata_bridge::config::StataBridgeConfig;
+#[cfg(unix)]
 use std::path::Path;
 use tauri::{AppHandle, Manager};
 
@@ -15,6 +16,7 @@ pub enum HomeAction {
     Github,
 }
 
+#[cfg(unix)]
 fn launch_args(cli: &Path, stata: &Path) -> Result<Vec<String>, &'static str> {
     // Finder and the user's shell can have different environments. Pin this session only.
     Ok(vec![
@@ -34,9 +36,14 @@ pub async fn home_action(app: AppHandle, action: HomeAction) -> Result<(), &'sta
             let stata = settings::active_installation()?
                 .filter(|a| a.usable)
                 .ok_or("invalidStata")?;
-            let args = launch_args(&cli, &stata.path)?;
-            terminal::open(&home, &args.iter().map(String::as_str).collect::<Vec<_>>())
-                .map_err(|_| "openTerminalError")
+            #[cfg(windows)]
+            let opened = terminal::open_windows(&home, &cli, &["run"], Some(&stata.path));
+            #[cfg(unix)]
+            let opened = {
+                let args = launch_args(&cli, &stata.path)?;
+                terminal::open(&home, &args.iter().map(String::as_str).collect::<Vec<_>>())
+            };
+            opened.map_err(|_| "openTerminalError")
         }
         HomeAction::ConfigFolder => {
             let file = StataBridgeConfig::config_path().map_err(|_| "openFolderError")?;
@@ -56,7 +63,7 @@ pub async fn home_action(app: AppHandle, action: HomeAction) -> Result<(), &'sta
     .map_err(|_| "openError")?
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[test]
