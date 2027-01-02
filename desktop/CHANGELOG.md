@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/aidea-labs/stata-bridge/compare/desktop-v0.2.0...desktop-v0.2.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **desktop:** verify approved draft before release preparation ([#42](https://github.com/aidea-labs/stata-bridge/issues/42)) ([b7385a2](https://github.com/aidea-labs/stata-bridge/commit/b7385a23005205981da8980eddf0dc8fae4718ef))
+
 ## [0.2.0](https://github.com/aidea-labs/stata-bridge/compare/desktop-v0.1.0...desktop-v0.2.0) (2027-01-02)
 
 
