@@ -22,7 +22,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxDiscovery as StataDiscovery;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod windows;
 
 #[cfg(target_os = "windows")]

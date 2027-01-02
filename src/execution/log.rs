@@ -1,9 +1,9 @@
 use super::{export::dated_path, input::command_transcript};
+use crate::fs_security;
 use chrono::{DateTime, Local};
 use std::{
-    fs::{DirBuilder, File, OpenOptions, TryLockError},
+    fs::{File, TryLockError},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -76,6 +76,8 @@ mod tests {
         log.write_command("display 42").unwrap();
         log.write_output("42\n").unwrap();
         log.close().unwrap();
+        // Windows range locks are mandatory for other file handles.
+        drop(log);
         let contents = fs::read_to_string(path).unwrap();
         assert!(contents.starts_with("Stata Bridge session log\n"));
         assert!(contents.contains("\n. display 42\n42\n"));
@@ -89,18 +91,9 @@ impl SessionLog {
         started: &DateTime<Local>,
         session_id: &str,
     ) -> io::Result<Self> {
-        let options = || {
-            let mut options = OpenOptions::new();
-            options
-                .read(true)
-                .append(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            options
-        };
         let (path, file) = if let Some(path) = requested {
             let path = working_dir.join(path);
-            let file = options().create(true).open(&path).map_err(|err| {
+            let file = fs_security::open_log(&path, false).map_err(|err| {
                 io::Error::new(
                     err.kind(),
                     format!("Cannot open log {}: {err}", path.display()),
@@ -109,11 +102,11 @@ impl SessionLog {
             (path, file)
         } else {
             let dir = working_dir.join(".stata");
-            DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+            fs_security::create_private_dirs(&dir)?;
             let mut suffix = 1;
             loop {
                 let path = dated_path(&dir, started, suffix, "log");
-                match options().create_new(true).open(&path) {
+                match fs_security::open_log(&path, true) {
                     Ok(file) => break (path, file),
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => suffix += 1,
                     Err(err) => {

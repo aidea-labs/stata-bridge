@@ -221,8 +221,9 @@ pub enum EventKind {
         size: usize,
         sha256: [u8; 32],
     },
-    /// All output for this task has been captured. A successful capture sends
-    /// this event before its Execution response, even when it emitted no chunks.
+    /// The worker has finished sending captured output for this task. A
+    /// successful capture sends this event before its Execution response,
+    /// including when it emitted no chunks.
     OutputEnd {
         task_id: TaskId,
         /// Number of emitted chunks, or the next sequence if there were more.

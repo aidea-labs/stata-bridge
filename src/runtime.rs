@@ -3,11 +3,18 @@ use std::io;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
+#[cfg(windows)]
+use std::{
+    borrow::Cow,
+    path::{Component, Path, Prefix},
+};
 
 use crate::discovery::StataInstallation;
+#[cfg(not(windows))]
+use crate::ffi::StataSetOutputBufferSize;
 use crate::ffi::{
     StataClearOutputBuffer, StataExecute, StataGetOutputBuffer, StataMain, StataSetBreak,
-    StataSetOutputBufferSize, StataShutdown,
+    StataShutdown,
 };
 use crate::loader::StataLoader;
 use crate::protocol::{
@@ -17,6 +24,8 @@ use sha2::{Digest, Sha256};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod streaming_identity;
+#[cfg(windows)]
+pub(crate) mod windows_identity;
 
 /// Represents a native Stata runtime.
 pub struct StataRuntime {
@@ -92,6 +101,73 @@ pub struct StataResult {
     pub output: String,
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_stata_path(path: &Path) -> Option<Cow<'_, str>> {
+    let text = path.to_str()?;
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Some(Cow::Borrowed(text));
+    };
+    let ordinary = match prefix.kind() {
+        Prefix::VerbatimDisk(_) if path.has_root() => Cow::Borrowed(&text[4..]),
+        Prefix::VerbatimUNC(_, _) => Cow::Owned(format!(r"\\{}", &text[8..])),
+        Prefix::VerbatimDisk(_) | Prefix::Verbatim(_) | Prefix::DeviceNS(_) => return None,
+        _ => return Some(Cow::Borrowed(text)),
+    };
+    // Ordinary Win32 paths can reinterpret names that are literal in the
+    // extended namespace. Reject those instead of changing which file is used.
+    for component in components {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name.to_str()?,
+            _ => return None,
+        };
+        let stem = name.split('.').next()?.trim_end_matches(' ');
+        let device = stem.to_ascii_uppercase();
+        let reserved = matches!(
+            device.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|&prefix| {
+            device.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(suffix.as_bytes(), [b'1'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+            })
+        });
+        if name.ends_with([' ', '.'])
+            || name.contains(['/', ':', '<', '>', '"', '|', '?', '*'])
+            || name.chars().any(char::is_control)
+            || reserved
+        {
+            return None;
+        }
+    }
+    Some(ordinary)
+}
+
+const fn streaming_capability(verified: bool) -> bool {
+    verified
+        && cfg!(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(windows, target_arch = "x86_64")
+        ))
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::streaming_capability;
+
+    #[test]
+    fn streaming_requires_both_a_verified_binary_and_the_verified_platform() {
+        assert!(!streaming_capability(false));
+        assert_eq!(
+            streaming_capability(true),
+            cfg!(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(windows, target_arch = "x86_64"),
+            ))
+        );
+    }
+}
+
 impl StataRuntime {
     /// Create a new Stata runtime without initializing it.
     ///
@@ -108,17 +184,26 @@ impl StataRuntime {
             .as_ref()
             .ok_or("Stata dynamic library not found")?;
 
-        // Configure the Stata installation directory.
+        // Stata's Windows runtime expects an ordinary path in SYSDIR_STATA.
+        #[cfg(windows)]
+        let install_dir = windows_stata_path(&installation.install_dir)
+            .ok_or("Stata installation directory is not representable as a Windows path")?;
+        #[cfg(windows)]
+        let install_dir = Path::new(&*install_dir);
+        #[cfg(not(windows))]
+        let install_dir = installation.install_dir.as_path();
         unsafe {
-            std::env::set_var("SYSDIR_STATA", &installation.install_dir);
+            std::env::set_var("SYSDIR_STATA", install_dir);
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let candidate = streaming_identity::Candidate::open(library_path);
+        #[cfg(windows)]
+        let candidate = windows_identity::Candidate::open(&installation);
         let loader = unsafe { StataLoader::new(library_path)? };
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
         let verified_streaming = candidate.is_some_and(|candidate| candidate.matches(&loader));
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
         let verified_streaming = false;
 
         // Construct the runtime instance.
@@ -273,14 +358,16 @@ impl StataRuntime {
 
     /// Whether this runtime matches the native build verified for streaming.
     pub fn supports_streaming(&self) -> bool {
-        self.verified_streaming
+        streaming_capability(self.verified_streaming)
     }
 
     /// Execute and emit ordered UTF-8 fragments while the native command runs.
     ///
     /// The output callback runs on a dedicated reader thread and must return
-    /// promptly. Its fragments together equal the output in a successful result.
-    /// The capture fails explicitly if the task exceeds 8 MiB or 65,536 fragments.
+    /// promptly. The fragments together equal the captured output in a successful
+    /// result. Bridge caps the capture at 8 MiB or 65,536 fragments.
+    /// On Windows, an extreme burst can overflow Stata's default output buffer
+    /// between reads. Bridge cannot detect text that Stata discards before capture.
     ///
     /// # Safety
     ///
@@ -328,15 +415,17 @@ impl StataRuntime {
             .into());
         }
         let (execute, get_output, clear_output) = self.command_functions()?;
+        #[cfg(not(windows))]
         let set_size = unsafe {
             *self
                 .loader
                 .get_symbol::<StataSetOutputBufferSize>(b"StataSO_SetOutputBufferSz\0")?
         };
         let command = CString::new(command)?;
-        // Allow native bursts above the bridge limit to be detected before the
-        // Stata buffer starts discarding old lines.
+        // Buffer resizing has been verified on macOS only. Windows uses the
+        // default native buffer, which may drop old output during a burst.
         unsafe {
+            #[cfg(not(windows))]
             set_size(
                 2 * if journal {
                     MAX_JOURNAL_BYTES
@@ -347,37 +436,18 @@ impl StataRuntime {
             clear_output();
         }
 
-        let result = thread::scope(|scope| -> io::Result<StataResult> {
-            let (stop, running) = mpsc::channel();
-            let (start, started) = mpsc::channel();
-            let reader = thread::Builder::new()
-                .name("stata-output".into())
-                .spawn_scoped(scope, move || {
-                    if started.recv().is_err() {
-                        return Ok(String::new());
-                    }
-                    capture_output(get_output, running, on_output, journal)
-                })?;
-            let return_code = self.run_command(
+        let result = run_streaming_capture(get_output, on_output, journal, |start| {
+            self.run_command(
                 move || {
                     on_start()?;
                     start.send(()).map_err(io::Error::other)
                 },
                 || unsafe { execute(command.as_ptr(), 0) },
-            );
-            // The reader performs its final drain after Execute and any
-            // in-flight break have returned.
-            drop(stop);
-            let output = reader
-                .join()
-                .map_err(|_| io::Error::other("Stata output reader panicked"))??;
-            Ok(StataResult {
-                return_code: return_code?,
-                output,
-            })
+            )
         });
 
         unsafe {
+            #[cfg(not(windows))]
             set_size(2 * 1024 * 1024);
             clear_output();
         }
@@ -466,6 +536,37 @@ impl Drop for StataRuntime {
     }
 }
 
+fn run_streaming_capture(
+    get_output: StataGetOutputBuffer,
+    on_output: impl FnMut(&str) -> io::Result<()> + Send,
+    journal: bool,
+    run: impl FnOnce(mpsc::Sender<()>) -> io::Result<i32>,
+) -> io::Result<StataResult> {
+    thread::scope(|scope| {
+        let (stop, running) = mpsc::channel();
+        let (start, started) = mpsc::channel();
+        let reader = thread::Builder::new()
+            .name("stata-output".into())
+            .spawn_scoped(scope, move || {
+                if started.recv().is_err() {
+                    return Ok(String::new());
+                }
+                capture_output(get_output, running, on_output, journal)
+            })?;
+        let return_code = run(start);
+        // The reader performs its final drain after the command and any
+        // in-flight break have returned.
+        drop(stop);
+        let output = reader
+            .join()
+            .map_err(|_| io::Error::other("Stata output reader panicked"))??;
+        Ok(StataResult {
+            return_code: return_code?,
+            output,
+        })
+    })
+}
+
 fn capture_output(
     get_output: StataGetOutputBuffer,
     running: mpsc::Receiver<()>,
@@ -487,9 +588,8 @@ fn capture_output(
         let finished = running
             .recv_timeout(INTERVAL)
             .is_err_and(|error| error == mpsc::RecvTimeoutError::Disconnected);
-        // On the verified build the getter drains the native deque into a
-        // separate string. Append does not change that string. Only this
-        // thread calls the getter and the owner waits before clearing it.
+        // Verified builds drain pending output into a separate string. Only
+        // this thread calls the getter and the owner waits before clearing it.
         let ptr = unsafe { get_output() };
         let mut incoming = if ptr.is_null() {
             &[][..]
@@ -586,6 +686,9 @@ fn decode_output(bytes: &mut Vec<u8>, finished: bool) -> String {
     bytes.drain(..consumed);
     decoded
 }
+
+#[cfg(test)]
+mod streaming_prototype;
 
 #[cfg(test)]
 mod tests {

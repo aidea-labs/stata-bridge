@@ -1,9 +1,9 @@
 use super::Result;
+use crate::fs_security;
 use chrono::{DateTime, Local};
 use std::{
-    fs::{DirBuilder, File},
+    fs::File,
     io::{self, BufWriter, Write},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 
@@ -48,10 +48,7 @@ impl ExportFormat {
                 Path::to_owned,
             );
             let parent = path.parent().ok_or("Expected an export file path")?;
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
+            fs_security::create_private_dirs(parent)?;
             if path.symlink_metadata().is_ok() {
                 if requested.is_some() {
                     return Err(format!("File already exists: {}", path.display()).into());
@@ -59,7 +56,7 @@ impl ExportFormat {
                 suffix += 1;
                 continue;
             }
-            let (file, temporary) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+            let (file, temporary) = fs_security::temporary_export(parent)?.into_parts();
             write(file, &path)?;
             match temporary.persist_noclobber(&path) {
                 Ok(()) => return Ok(path),
@@ -139,4 +136,43 @@ fn write_commented(out: &mut impl Write, command: &str) -> io::Result<()> {
         .replace("/*", "/ *")
         .replace("*/", "* /");
     writeln!(out, "{text}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_completed_export_never_replaces_an_existing_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("导出 results").join("answer.do");
+        let first = ExportFormat::DoFile
+            .write_new(Some(&path), root.path(), |mut file, _| {
+                file.write_all(b"display 42\n")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(first, path);
+        assert!(
+            ExportFormat::DoFile
+                .write_new(Some(&path), root.path(), |_, _| {
+                    panic!("must not open an existing export");
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), b"display 42\n");
+    }
+
+    #[test]
+    fn a_failed_export_does_not_publish_or_leave_a_temporary_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("partial.log");
+        let result = ExportFormat::Log.write_new(Some(&path), root.path(), |mut file, _| {
+            file.write_all(b"incomplete")?;
+            Err("fixture stopped writing".into())
+        });
+        assert!(result.is_err());
+        assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+    }
 }

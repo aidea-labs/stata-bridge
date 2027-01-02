@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -9,15 +10,29 @@ use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::json;
 use tokio::{process::Command, time::timeout};
 
-fn isolated(home: &Path) -> Command {
-    isolated_binary(home, env!("CARGO_BIN_EXE_stata-mcp"))
+fn test_binary(name: &str, cargo_path: &str) -> PathBuf {
+    // Native tests can be run on a machine other than the build host.
+    std::env::var_os("STATA_TEST_BINARY_DIR")
+        .map(|dir| PathBuf::from(dir).join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        .unwrap_or_else(|| PathBuf::from(cargo_path))
 }
 
-fn isolated_binary(home: &Path, executable: &str) -> Command {
+fn isolated(home: &Path) -> Command {
+    isolated_binary(
+        home,
+        test_binary("stata-mcp", env!("CARGO_BIN_EXE_stata-mcp")),
+    )
+}
+
+fn history_path(home: &Path) -> PathBuf {
+    home.join("data/.stata-bridge/worker.db")
+}
+
+fn isolated_binary(home: &Path, executable: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(executable);
     command
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("STATA_BRIDGE_CONFIG_PATH", home.join("config.toml"))
+        .env("STATA_BRIDGE_DATA_PATH", home.join("data"))
         .env_remove("STATA_APP_PATH")
         .current_dir(home)
         .stdin(Stdio::piped())
@@ -31,8 +46,12 @@ async fn cli_mcp_server_accepts_default_and_explicit_stdio()
 -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
     let app = mock_installation(home.path());
+    fs::write(home.path().join("config.toml"), "stata_path = [")?;
     let cli = || {
-        let mut command = isolated_binary(home.path(), env!("CARGO_BIN_EXE_stata-cli"));
+        let mut command = isolated_binary(
+            home.path(),
+            test_binary("stata-cli", env!("CARGO_BIN_EXE_stata-cli")),
+        );
         command.arg("mcp-server").env("STATA_APP_PATH", &app);
         command
     };
@@ -70,11 +89,12 @@ async fn cli_mcp_server_accepts_default_and_explicit_stdio()
     let invalid = cli().args(["-t", "sse"]).output().await?;
     assert_eq!(invalid.status.code(), Some(2));
     assert!(invalid.stdout.is_empty());
-    assert!(!home.path().join(".statamcp/worker.db").exists());
+    assert!(!history_path(home.path()).exists());
     Ok(())
 }
 
 // Discovery only: these files must never be loaded into a worker.
+#[cfg(unix)]
 fn mock_installation(home: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let app = home.join("Applications/StataMP.app");
@@ -94,6 +114,18 @@ fn mock_installation(home: &Path) -> PathBuf {
     )
     .unwrap();
     if cfg!(target_os = "macos") { app } else { exe }
+}
+
+#[cfg(windows)]
+fn mock_installation(home: &Path) -> PathBuf {
+    let directory = home.join("Stata 数据 with spaces");
+    fs::create_dir_all(&directory).unwrap();
+    let executable = directory.join("StataMP-64.exe");
+    // Use an ordinary executable to exercise PE validation without Stata.
+    fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    fs::write(directory.join("isstata.195"), "").unwrap();
+    fs::write(directory.join("mp-64.dll"), "").unwrap();
+    executable
 }
 
 #[tokio::test]
@@ -125,15 +157,16 @@ async fn help_reads_local_documents_without_a_worker() -> Result<(), Box<dyn std
         "{pstd}{cmd:Local help fragment}{p_end}\n",
     )?;
 
-    let binary = directory.path().join("stata-mcp");
-    fs::copy(env!("CARGO_BIN_EXE_stata-mcp"), &binary)?;
-    let mut server = Command::new(binary)
+    let binary = directory
+        .path()
+        .join(format!("stata-mcp{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(
+        test_binary("stata-mcp", env!("CARGO_BIN_EXE_stata-mcp")),
+        &binary,
+    )?;
+    let mut server = isolated_binary(directory.path(), binary)
         .env("STATA_APP_PATH", app)
         .env("S_ADO", "BASE")
-        .current_dir(directory.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()?;
     assert!(!directory.path().join("stata-worker").exists());
 
@@ -173,17 +206,12 @@ async fn auto_selection_persists_and_env_only_overrides_for_one_launch()
 -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
     let app = mock_installation(home.path()).canonicalize()?;
-    let config_path = Command::new(env!("CARGO_BIN_EXE_stata-cli"))
-        .env("HOME", home.path())
-        .args(["config", "path"])
-        .output()
-        .await?;
-    let config = PathBuf::from(String::from_utf8(config_path.stdout)?.trim());
-    assert!(config.starts_with(home.path()));
+    let config = home.path().join("config.toml");
 
     timeout(Duration::from_secs(30), async {
         for i in 0..2 {
             let mut command = isolated(home.path());
+            command.env("HOME", home.path());
             if i == 1 {
                 let override_dir = home.path().join("override");
                 command.env("STATA_APP_PATH", mock_installation(&override_dir));
@@ -200,7 +228,10 @@ async fn auto_selection_persists_and_env_only_overrides_for_one_launch()
         }
         // Removing the selected library must prevent a silent switch to another version.
         fs::remove_file(app.join("Contents/MacOS/libstata-mp.dylib"))?;
-        let output = isolated(home.path()).output().await?;
+        let output = isolated(home.path())
+            .env("HOME", home.path())
+            .output()
+            .await?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("stata-cli config"));
         Ok(())
@@ -211,9 +242,11 @@ async fn auto_selection_persists_and_env_only_overrides_for_one_launch()
 #[tokio::test]
 async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
-    let mut server = isolated(home.path())
-        .env("STATA_APP_PATH", mock_installation(home.path()))
-        .spawn()?;
+    let config = stata_bridge::config::StataBridgeConfig {
+        stata_path: Some(mock_installation(home.path())),
+    };
+    fs::write(home.path().join("config.toml"), toml::to_string(&config)?)?;
+    let mut server = isolated(home.path()).spawn()?;
 
     timeout(Duration::from_secs(10), async {
         let reader = server.stdout.take().unwrap();
@@ -236,6 +269,12 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
                 .input_schema
         };
         let run_tool = tools.iter().find(|tool| tool.name == "run").unwrap();
+        assert!(
+            run_tool
+                .description
+                .as_deref()
+                .is_some_and(|description| description.contains("full captured output"))
+        );
         let result = run_tool.output_schema.as_ref().expect("run output schema");
         assert_eq!(result["properties"]["runs"]["type"], "array");
         assert!(serde_json::to_string(result)?.contains("content_index"));
@@ -287,7 +326,7 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
         }
         assert!(!home.path().join(".statamcp/do-files").exists());
         assert!(!home.path().join(".statamcp/stata-logs").exists());
-        assert!(!home.path().join(".statamcp/worker.db").exists());
+        assert!(!history_path(home.path()).exists());
 
         client.cancel().await?;
         assert!(server.wait().await?.success());
@@ -296,6 +335,7 @@ async fn list_stata_tools_over_stdio() -> Result<(), Box<dyn std::error::Error>>
     .await?
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn history_write_failure_preserves_the_worker_result()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -341,7 +381,7 @@ done
             )
         };
         let initial = run(&["display 1"]).await?.structured_content.unwrap();
-        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        let db = rusqlite::Connection::open(history_path(home.path()))?;
         db.execute_batch(
             "CREATE TRIGGER reject_finish BEFORE UPDATE OF status ON runs
             WHEN NEW.status IN ('Done','Fail') OR (NEW.run_id=5 AND NEW.status='Skipped')
@@ -435,6 +475,124 @@ done
     .await?
 }
 
+#[tokio::test]
+#[ignore = "requires licensed Stata with verified graph capture"]
+async fn cli_and_both_mcp_entry_points_share_the_isolated_history()
+-> Result<(), stata_bridge::execution::ExecutionError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use stata_bridge::GraphStore;
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("研究 workspace");
+    fs::create_dir(&home)?;
+    let installation = std::env::var_os("STATA_APP_PATH")
+        .ok_or("set STATA_APP_PATH to a licensed Stata installation")?;
+    let config = stata_bridge::config::StataBridgeConfig {
+        stata_path: Some(installation.into()),
+    };
+    fs::write(home.join("config.toml"), toml::to_string(&config)?)?;
+
+    let cli = test_binary("stata-cli", env!("CARGO_BIN_EXE_stata-cli"));
+    let mcp = test_binary("stata-mcp", env!("CARGO_BIN_EXE_stata-mcp"));
+    let database = history_path(&home);
+    let path = isolated_binary(&home, &cli)
+        .args(["run", "--db-path"])
+        .output()
+        .await?;
+    assert!(path.status.success());
+    assert_eq!(Path::new(String::from_utf8(path.stdout)?.trim()), database);
+    assert!(!database.exists());
+
+    fs::write(home.join("setup.do"), "display \"CLI_ISOLATED_HISTORY\"\n")?;
+    let batch = isolated_binary(&home, &cli)
+        .args(["run", "--batch", "setup.do"])
+        .output()
+        .await?;
+    assert!(batch.status.success(), "{batch:?}");
+    assert!(database.is_file());
+
+    for (binary, args, label) in [
+        (&mcp, &[][..], "standalone_mcp"),
+        (&cli, &["mcp-server"][..], "cli_mcp"),
+    ] {
+        let mut server = isolated_binary(&home, binary).args(args).spawn()?;
+        timeout(Duration::from_secs(45), async {
+            let client =
+                ().serve((server.stdout.take().unwrap(), server.stdin.take().unwrap()))
+                    .await?;
+            let commands = [
+                "set obs 8",
+                "generate x = _n",
+                "generate y = 2*x + mod(x, 2)",
+                "scatter y x, name(isolated_graph)",
+                "display _N",
+            ];
+            let reply = client
+                .call_tool(
+                    CallToolRequestParams::new("run")
+                        .with_arguments(serde_json::from_value(json!({"codeblocks": commands}))?),
+                )
+                .await?;
+            let result = reply
+                .structured_content
+                .as_ref()
+                .expect("structured MCP output");
+            let runs = result["runs"].as_array().expect("MCP runs");
+            assert_eq!(runs.len(), commands.len(), "{label}");
+            assert!(
+                runs.iter().all(|run| run["return_code"] == 0),
+                "{label}: {runs:?}"
+            );
+            assert_eq!(runs[4]["output"].as_str().unwrap().trim(), "8");
+
+            let graph = &runs[3]["graphs"][0];
+            let graph_id = graph["graph_id"].as_str().expect("stored graph ID");
+            let index = graph["content_index"]
+                .as_u64()
+                .expect("image content index");
+            let preview = reply.content[index as usize]
+                .as_image()
+                .expect("PNG preview");
+            assert_eq!(preview.mime_type, "image/png");
+            assert!(
+                STANDARD
+                    .decode(&preview.data)?
+                    .starts_with(b"\x89PNG\r\n\x1a\n")
+            );
+            let stored = GraphStore::open(&database)?.get(graph_id)?;
+            assert!(stored.to_gph().starts_with(b"StataFileTM:"));
+
+            let export = client
+                .call_tool(CallToolRequestParams::new("export_as_log").with_arguments(
+                    serde_json::from_value(json!({"path": format!("{label}.log")}))?,
+                ))
+                .await?
+                .into_typed::<PathBuf>()?;
+            let captured = fs::read_to_string(export)?;
+            assert!(captured.contains(". display _N\n8"));
+            assert!(!captured.contains("CLI_ISOLATED_HISTORY"));
+            client.cancel().await?;
+            assert!(server.wait().await?.success());
+            Ok::<_, stata_bridge::execution::ExecutionError>(())
+        })
+        .await??;
+    }
+
+    let db = rusqlite::Connection::open(&database)?;
+    let workers: u32 = db.query_row("SELECT count(*) FROM workers", [], |row| row.get(0))?;
+    assert_eq!(workers, 3);
+    let graphs: u32 = db.query_row("SELECT count(*) FROM graphs", [], |row| row.get(0))?;
+    assert_eq!(graphs, 2);
+    let cli_commands: u32 = db.query_row(
+        "SELECT count(*) FROM runs WHERE command=?",
+        ["do \"setup.do\""],
+        |row| row.get(0),
+    )?;
+    assert_eq!(cli_commands, 1);
+    assert!(!home.join(".statamcp/worker.db").exists());
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "requires a licensed Stata installation"]
@@ -460,7 +618,7 @@ async fn failed_history_commit_does_not_repeat_a_stata_mutation()
             .await?
             .structured_content
             .unwrap();
-        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        let db = rusqlite::Connection::open(history_path(home.path()))?;
         db.execute_batch(
             "CREATE TRIGGER reject_done BEFORE UPDATE OF status ON runs
              WHEN NEW.run_id=3 AND NEW.status='Done'
@@ -502,12 +660,14 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let exe = dir.path().join("stata-mcp");
     fs::copy(env!("CARGO_BIN_EXE_stata-mcp"), &exe)?;
-    let mut server = Command::new(exe)
+    let mut server = isolated_binary(dir.path(), exe)
         .env("HOME", dir.path())
-        .current_dir(dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
+        .env(
+            "STATA_APP_PATH",
+            std::env::var_os("STATA_APP_PATH")
+                .unwrap_or_else(|| "/Applications/StataNow/StataMP.app".into()),
+        )
+        .env_remove("STATA_BRIDGE_DATA_PATH")
         .spawn()?;
     let pid = server.id().unwrap();
     let children = || {
@@ -594,7 +754,9 @@ async fn lazy_worker_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
         let transcript = &large_reply.content[0].as_text().unwrap().text;
         assert!(transcript.starts_with(". quietly {\n预览"));
         assert_eq!(transcript.matches(". quietly {").count(), 1);
-        assert!(transcript.contains("[Output truncated."));
+        assert!(transcript.contains(
+            "[Output truncated. Use export_as_log to retrieve the full captured output.]"
+        ));
         let large = large_reply.into_typed::<serde_json::Value>()?;
         let preview = large["runs"][0]["output"].as_str().unwrap();
         assert_eq!(large["runs"][0]["run_id"], 7);
@@ -770,7 +932,7 @@ async fn run_returns_png_blocks_for_only_the_current_runs()
         );
         assert_eq!(failed.matches("r(459);").count(), 1);
         assert_eq!(records[1]["graphs"][0]["title"], "Mileage");
-        let db = GraphStore::open(home.path().join(".statamcp/worker.db"))?;
+        let db = GraphStore::open(history_path(home.path()))?;
         let stored = db.list(result["session_id"].as_str().unwrap(), None)?;
         assert_eq!(stored.len(), 3);
         for (i, (block, number, name, index)) in
@@ -852,7 +1014,7 @@ async fn ordinary_cancellation_stops_only_the_requested_batch()
             .await?
             .structured_content
             .unwrap();
-        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        let db = rusqlite::Connection::open(history_path(home.path()))?;
         let states = || -> rusqlite::Result<Vec<String>> {
             db.prepare("SELECT status FROM runs WHERE run_id >= 2 ORDER BY run_id")?
                 .query_map([], |row| row.get(0))?
@@ -957,7 +1119,7 @@ async fn native_tasks_keep_one_worker_and_cancel_only_the_requested_batch()
         let CallToolResponse::Task(queued) = run(&["clear"]).await? else {
             panic!("expected queued task")
         };
-        let db = rusqlite::Connection::open(home.path().join(".statamcp/worker.db"))?;
+        let db = rusqlite::Connection::open(history_path(home.path()))?;
         let states = || -> rusqlite::Result<Vec<(u64, String, String)>> {
             db.prepare("SELECT run_id, command, status FROM runs WHERE run_id>=3 ORDER BY run_id")?
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?

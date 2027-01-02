@@ -21,4 +21,5 @@ pub type StataShutdown = unsafe extern "C" fn();
 pub type StataSetBreak = unsafe extern "C" fn();
 
 /// Set the capacity of the native output buffer, in bytes.
+#[cfg(not(windows))]
 pub(crate) type StataSetOutputBufferSize = unsafe extern "C" fn(usize);
