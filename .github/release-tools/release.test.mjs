@@ -71,6 +71,13 @@ test('Desktop-only feature never bumps Core', async () => {
   assert.equal(pr.updates.some(u=>u.path==='Cargo.toml'),false);
   assertDesktopVersions(pr,'0.2.0','1.0.0');
 });
+test('Recovery fix proposes Desktop 0.2.1 without changing existing Core 1.1.0', async () => {
+  const [pr]=await proposed([commit(1,'fix(desktop): verify draft access',['desktop/scripts/prepare-release.py','.github/workflows/desktop-release.yml'])],{'.':'1.1.0',desktop:'0.2.0'});
+  const versions=JSON.parse(apply(pr,'.github/.release-please-manifest.json',JSON.stringify({'.':'1.1.0',desktop:'0.2.0'})));
+  assert.deepEqual(versions,{'.':'1.1.0',desktop:'0.2.1'});
+  assert.equal(pr.updates.some(u=>u.path==='Cargo.toml'),false);
+  assertDesktopVersions(pr,'0.2.1','1.1.0');
+});
 test('Mixed changes preserve each independent semver and release atomically', async () => {
   const [pr]=await proposed([commit(2,'feat(core): add command',['src/lib.rs']),commit(1,'feat(desktop): new setting',['desktop/src/App.tsx'])]);
   assert.deepEqual(versionsOf(pr),{'.':'1.1.0',desktop:'0.2.0'});
@@ -96,6 +103,15 @@ test('Core already public: retry only Desktop; published Desktop only repairs st
   assert.equal(plan(published,published,{version:'0.2.0'}).repair_index,false);
   assert.equal(plan(published,published,{version:'0.3.0'}).repair_index,false);
   assert.equal(compareVersions('0.10.0','0.9.2'),1);
+});
+test('Only the exact unshipped empty Desktop 0.2.0 draft is superseded after Core is public', () => {
+  const oldSha='5873addcbaed15d33ccb80e5a6009b6d8034aa68';
+  assert.equal(plan(published,draft,undefined,{'desktop-v0.2.0':oldSha}).desktop_pending,false);
+  assert.equal(plan(published,{...draft,assets:[{name:'installer'}]},undefined,{'desktop-v0.2.0':oldSha}).desktop_pending,true);
+  assert.equal(plan(published,draft).desktop_pending,true);
+  assert.equal(plan(draft,draft,undefined,{'desktop-v0.2.0':oldSha,'v1.1.0':oldSha}).desktop_pending,true);
+  const newer=resolvePlan({'.':'1.1.0',desktop:'0.2.1'},tag=>tag.startsWith('desktop-v')?draft:published,()=>oldSha,()=>undefined);
+  assert.equal(newer.desktop_pending,true);
 });
 test('Desktop dispatch waits for published matching Core dist manifest; index waits for published Desktop', () => {
   assert.equal(coreReady('v1.1.0',()=>draft), false);

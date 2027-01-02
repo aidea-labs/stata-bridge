@@ -39,3 +39,11 @@ Local checks: `npm ci --ignore-scripts && npm test` in this directory;
 `python3 -B desktop/scripts/test_prepare_release.py` from repository root
 (Python 3.11+). The release configuration pull-request check uses no publishing
 credentials and the fixtures never create GitHub releases.
+
+The initial `desktop-v0.2.0` draft was never distributed: its read-only prepare
+job could not see the GitHub draft. The exact empty draft is superseded by
+`desktop-v0.2.1`; the old tag and draft remain intact and private. A separate
+tag-only verification job checks draft visibility using the minimum required
+GitHub write permission, passes the verified commit SHA, and never writes to
+the repository. Preview, build and validation jobs keep read-only permissions;
+existing signing environment restrictions are unchanged.
