@@ -40,3 +40,7 @@ pub mod help;
 pub mod execution;
 
 pub mod mcp;
+
+mod fs_security;
+#[cfg(windows)]
+mod windows_security;
