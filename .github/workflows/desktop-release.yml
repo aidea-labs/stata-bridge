@@ -3,6 +3,14 @@ name: Desktop release
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Approved Desktop draft tag (empty for preview)
+        type: string
+        default: ''
+      core_tag:
+        description: Published Core tag bundled into that Desktop release
+        type: string
+        default: ''
       windows:
         description: Also test both Windows installers without publishing
         type: boolean
@@ -18,28 +26,59 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.ref_type == 'tag' && 'publish' || github.ref }}
+  group: desktop-${{ (github.ref_type == 'tag' || inputs.release_tag != '') && 'publish' || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.prepare.outputs.release }}
+      sign: ${{ steps.prepare.outputs.sign }}
+      core_sha: ${{ steps.prepare.outputs.core_sha }}
+      core_version: ${{ steps.prepare.outputs.core_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify approved release tags and the published Core
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CORE_TAG: ${{ inputs.core_tag }}
+        run: python3 desktop/scripts/prepare-release.py
+
   macos:
+    needs: prepare
     name: macOS / ${{ matrix.arch }}
     runs-on: macos-15
     # Only the two push tag patterns above may enter the signing environment.
-    environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'desktop-signing' || 'desktop-preview' }}
+    environment: ${{ needs.prepare.outputs.sign == 'true' && 'desktop-signing' || 'desktop-preview' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         arch: [aarch64, x86_64]
     env:
-      SIGN: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-      RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') }}
+      SIGN: ${{ needs.prepare.outputs.sign }}
+      RELEASE: ${{ needs.prepare.outputs.release }}
       TARGET: ${{ matrix.arch }}-apple-darwin
+      CORE_VERSION: ${{ needs.prepare.outputs.core_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Use exactly the published Core source
+        if: env.RELEASE == 'true'
+        shell: bash
+        working-directory: .
+        env:
+          CORE_SHA: ${{ needs.prepare.outputs.core_sha }}
+        run: |
+          git restore --source "$CORE_SHA" --staged --worktree -- Cargo.toml Cargo.lock src assets tests dist-workspace.toml
+          git diff --exit-code "$CORE_SHA" -- Cargo.toml Cargo.lock src assets tests dist-workspace.toml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -145,6 +184,9 @@ jobs:
               fi
             fi
           done
+          if [[ "$RELEASE" == true ]]; then
+            test "$(cat "$app/Contents/Resources/core/version")" = "$CORE_VERSION"
+          fi
           mkdir -p out
           cp "$image" "out/Stata-Bridge-Desktop_${VERSION}_${arch}.dmg"
           if [[ "$SIGN" == true ]]; then
@@ -184,6 +226,7 @@ jobs:
           retention-days: 7
 
   windows:
+    needs: prepare
     name: Windows / ${{ matrix.arch }}
     # Branch previews must not opt release tags into Windows distribution.
     if: >-
@@ -191,7 +234,7 @@ jobs:
       inputs.windows ||
       (vars.DESKTOP_WINDOWS_ENABLED == 'true' && !startsWith(github.ref, 'refs/tags/desktop-sign-test-'))
     runs-on: ${{ matrix.runner }}
-    environment: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') && 'desktop-signing' || 'desktop-preview' }}
+    environment: ${{ needs.prepare.outputs.release == 'true' && 'desktop-signing' || 'desktop-preview' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -204,12 +247,23 @@ jobs:
         working-directory: desktop
         shell: pwsh
     env:
-      RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') }}
+      RELEASE: ${{ needs.prepare.outputs.release }}
       TARGET: ${{ matrix.arch }}-pc-windows-msvc
+      CORE_VERSION: ${{ needs.prepare.outputs.core_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Use exactly the published Core source
+        if: env.RELEASE == 'true'
+        shell: bash
+        working-directory: .
+        env:
+          CORE_SHA: ${{ needs.prepare.outputs.core_sha }}
+        run: |
+          git restore --source "$CORE_SHA" --staged --worktree -- Cargo.toml Cargo.lock src assets tests dist-workspace.toml
+          git diff --exit-code "$CORE_SHA" -- Cargo.toml Cargo.lock src assets tests dist-workspace.toml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -267,6 +321,7 @@ jobs:
           $version = (Get-Content "$dir/core/version" -Raw).Trim()
           $reported = & "$dir/core/stata-cli.exe" --version
           if ($LASTEXITCODE -ne 0 -or !$version -or "$reported" -notlike "*$version*") { throw "Core version mismatch" }
+          if ($env:RELEASE -eq 'true' -and $version -ne $env:CORE_VERSION) { throw "Unexpected released Core version $version" }
           Write-Host "Installed CLI reports $reported"
           New-Item -ItemType Directory out | Out-Null
           $dest = "out/windows-${{ matrix.arch }}-setup.exe"
@@ -317,9 +372,9 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [macos, windows]
+    needs: [prepare, macos, windows]
     if: >-
-      always() && !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') &&
+      always() && !cancelled() && needs.prepare.outputs.release == 'true' &&
       needs.macos.result == 'success' &&
       (needs.windows.result == 'success' || (vars.DESKTOP_WINDOWS_ENABLED != 'true' && needs.windows.result == 'skipped'))
     env:
@@ -365,13 +420,13 @@ jobs:
             test -s "desktop/out/Stata-Bridge-Desktop_${version}_${arch}.dmg"
             test -s "$assets/stata-bridge-desktop-$version-darwin-$arch.app.tar.gz"
           done
-          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
-            --title "Stata Bridge Desktop $version" \
-            --notes "$notes" "${files[@]}"
-          # Existing Desktop clients poll this stable URL. Only the small index moves.
-          if gh release view desktop-latest >/dev/null 2>&1; then
-            gh release upload desktop-latest "$assets/latest.json" --clobber
-          else
-            gh release create desktop-latest --target "$GITHUB_SHA" --prerelease --latest=false \
-              --title "Desktop automatic updates" --notes "Update metadata for Stata Bridge Desktop." "$assets/latest.json"
+          # Release Please created the approved Desktop draft. Never create a
+          # second tag or overwrite a published version, even on a retry.
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          if [[ "$draft" == true ]]; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            original_notes=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)
+            gh release edit "$GITHUB_REF_NAME" --latest=false --draft=false \
+              --title "Stata Bridge Desktop $version" --notes "$original_notes"$'\n\n'"$notes"
           fi
+          node .github/release-tools/desktop-index.mjs "$GITHUB_REF_NAME"
