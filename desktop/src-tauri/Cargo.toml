@@ -1,6 +1,6 @@
 [package]
 name = "stata-bridge-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Stata Bridge Desktop"
 edition = "2024"
 
