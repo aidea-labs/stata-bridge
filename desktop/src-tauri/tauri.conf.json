@@ -1,0 +1,58 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Stata Bridge Desktop",
+  "version": "0.1.0",
+  "identifier": "com.aidea-labs.stata-bridge.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build && node scripts/bundle-core.mjs",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Stata Bridge Desktop",
+        "width": 1000,
+        "height": 680,
+        "minWidth": 800,
+        "minHeight": 540,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 10,
+          "y": 42
+        }
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "bundled-core/": "core/",
+      "../src/components/ui/LICENSE": "licenses/shadcn-ui.txt",
+      "../src/components/ui/LICENSE.lobehub": "licenses/lobehub-icons.txt",
+      "../node_modules/@fontsource-variable/geist/LICENSE": "licenses/geist.txt"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM5MTVCOTQxRERBQkY4NDEKUldSQitLdmRRYmtWeVhOUEN0dGhkZnNkU05DdHZXMHVZMGpheEZkZGljRVVFVWE1ck9xNUZwcDcK",
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://github.com/aidea-labs/stata-bridge/releases/download/desktop-latest/latest.json"
+      ]
+    }
+  }
+}

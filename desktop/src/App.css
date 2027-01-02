@@ -1,0 +1,17 @@
+@import "@fontsource-variable/geist";
+@import "tailwindcss" source("./");
+@import "./styles/colors.css";
+@import "./styles/spacing.css";
+@import "./styles/typography.css";
+
+@custom-variant compact (@media (max-height: 620px));
+
+@layer base {
+  body {
+    @apply overflow-hidden bg-background font-sans antialiased text-body text-foreground;
+  }
+
+  button {
+    font: inherit;
+  }
+}

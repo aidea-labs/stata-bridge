@@ -1,0 +1,32 @@
+name: Release configuration checks
+on:
+  pull_request:
+    branches: [main, feat/desktop]
+    paths:
+      - '.github/release-tools/**'
+      - '.github/workflows/*release*.yml'
+      - '.github/workflows/publish.yml'
+      - '.github/release-please-config.json'
+      - '.github/.release-please-manifest.json'
+      - 'desktop/scripts/*release*.py'
+      - 'desktop/package.json'
+      - 'desktop/src-tauri/Cargo.toml'
+      - 'desktop/src-tauri/Cargo.lock'
+      - 'desktop/src-tauri/tauri.conf.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - working-directory: .github/release-tools
+        run: npm ci --ignore-scripts && npm test
+      - run: python3 -B desktop/scripts/test_prepare_release.py

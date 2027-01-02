@@ -3,16 +3,24 @@ name: Release and publish
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      resume:
+        description: Resume approved release PRs and existing drafts (false only validates configuration)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Do not start the next release while the current release is being distributed.
+concurrency:
+  group: release-please-main
+  cancel-in-progress: false
+
 jobs:
   release-please:
     runs-on: ubuntu-latest
-    concurrency:
-      group: release-please-main
-      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -20,27 +28,93 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       sha: ${{ steps.release.outputs.sha }}
-      tag: ${{ steps.release.outputs.tag_name }}
+      core_pending: ${{ steps.plan.outputs.core_pending }}
+      core_tag: ${{ steps.plan.outputs.core_tag }}
+      desktop_pending: ${{ steps.plan.outputs.desktop_pending }}
+      desktop_tag: ${{ steps.plan.outputs.desktop_tag }}
+      repair_index: ${{ steps.plan.outputs.repair_index }}
     steps:
-      - name: Update the release PR or create the tagged draft
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Check the release plan without publishing
+        working-directory: .github/release-tools
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          python3 -B ../../desktop/scripts/test_prepare_release.py
+      - name: Reject unpaired Core release candidates before any tagging
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.resume)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/release-tools/assert-release-group.mjs
+      - name: Create tagged drafts only for merged release PRs
         id: release
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.resume)
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           config-file: .github/release-please-config.json
           manifest-file: .github/.release-please-manifest.json
+          skip-github-pull-request: true
+      - name: Resolve pending drafts (including retries)
+        id: plan
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.resume)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/release-tools/release-state.mjs plan
 
   dispatch-dist:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: needs.release-please.outputs.core_pending == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       actions: write
+      contents: read
     steps:
-      - name: Build and publish the draft from its tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and publish the approved draft from its tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release-please.outputs.tag }}
-        run: gh workflow run cargo-dist-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
+          TAG: ${{ needs.release-please.outputs.core_tag }}
+        run: |
+          node .github/release-tools/dispatch-release.mjs cargo-dist-release.yml "$TAG" "tag=$TAG"
+          node .github/release-tools/release-state.mjs wait-core "$TAG"
+
+  dispatch-desktop:
+    needs: [release-please, dispatch-dist]
+    if: >-
+      always() && !cancelled() && needs.release-please.result == 'success' &&
+      (needs.dispatch-dist.result == 'success' || needs.dispatch-dist.result == 'skipped') &&
+      (needs.release-please.outputs.desktop_pending == 'true' || needs.release-please.outputs.repair_index == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Publish Desktop only after the exact Core release is public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_TAG: ${{ needs.release-please.outputs.core_tag }}
+          DESKTOP_TAG: ${{ needs.release-please.outputs.desktop_tag }}
+          REPAIR_INDEX: ${{ needs.release-please.outputs.repair_index }}
+        run: |
+          node .github/release-tools/release-state.mjs wait-core "$CORE_TAG"
+          if [[ "$REPAIR_INDEX" == true ]]; then
+            node .github/release-tools/desktop-index.mjs "$DESKTOP_TAG"
+          else
+            node .github/release-tools/dispatch-release.mjs desktop-release.yml "$DESKTOP_TAG" "release_tag=$DESKTOP_TAG" "core_tag=$CORE_TAG"
+          fi
+          node .github/release-tools/release-state.mjs wait-desktop "$DESKTOP_TAG"
 
   publish-cargo:
     needs: release-please
@@ -55,12 +129,38 @@ jobs:
         with:
           ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
-
       - name: Request a short-lived crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo +stable publish --locked
+
+  next-release-pr:
+    needs: [release-please, dispatch-dist, dispatch-desktop]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || inputs.resume) && needs.release-please.result == 'success' &&
+      (needs.dispatch-dist.result == 'success' || needs.dispatch-dist.result == 'skipped') &&
+      (needs.dispatch-desktop.result == 'success' || needs.dispatch-desktop.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - name: Propose the next coordinated release (never merges it)
+        working-directory: .github/release-tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm ci --ignore-scripts
+          node create-release-pr.mjs
